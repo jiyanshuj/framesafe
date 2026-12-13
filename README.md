@@ -78,27 +78,40 @@ json_str = dumps(payload, policy=policy)
 
 ## FastAPI Usage
 
+Call `framesafe.integrations.fastapi.install(app)` so endpoints can return raw DataFrames, NumPy arrays, or nested dicts directly without wrapping every return value:
+
 ```python
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI
-from framesafe.integrations.fastapi import FrameSafeResponse
+from framesafe import SerializationPolicy
+from framesafe.integrations.fastapi import FrameSafeResponse, install
 
 app = FastAPI()
+install(app, policy=SerializationPolicy(inf_mode="null"))
 
 
 @app.get("/predictions")
-def predictions() -> FrameSafeResponse:
+def predictions():
+    df = pd.DataFrame({"id": [1, 2], "score": [0.91, np.nan]})
+    return {"predictions": df, "weights": np.array([0.1, 0.2], dtype=np.float32)}
+
+
+# Or return FrameSafeResponse directly on an individual route:
+@app.get("/manual")
+def manual_predictions() -> FrameSafeResponse:
     df = pd.DataFrame({"id": [1, 2], "score": [0.91, np.nan]})
     return FrameSafeResponse({"predictions": df})
 ```
 
 ### Important FastAPI Caveats
 
-1. **Returning a `Response` instance bypasses `response_model` validation:**
-   When a path operation returns `FrameSafeResponse(...)` directly, FastAPI treats it as a pre-built `Response` and skips `response_model` validation, response filtering, and Pydantic serialization. If you need `response_model` validation, convert your payload with `serialize(...)` and return the resulting Python dict/list instead.
-2. **Limitations of `default_response_class=FrameSafeResponse`:**
-   Setting `FastAPI(default_response_class=FrameSafeResponse)` (or `@app.get(..., response_class=FrameSafeResponse)`) does **not** bypass FastAPI's `jsonable_encoder` when an endpoint returns raw objects. FastAPI runs `jsonable_encoder(result)` *before* passing the output to `FrameSafeResponse.render()`, and `jsonable_encoder` raises `ValueError` on `pd.DataFrame` and `np.ndarray` instances. Return `FrameSafeResponse(...)` directly—or call `serialize(...)` first—when returning Pandas or NumPy objects.
+1. **Zero-friction setup (`install(app, policy=...)`) preserves `response_model`:**
+   `install(app)` configures route conversion only for that `FastAPI` / `APIRouter` instance (with no global monkey-patching) and runs *before* `response_model` validation and response filtering (`include`, `exclude`, `exclude_none`, `exclude_unset`, `by_alias`).
+2. **Returning `FrameSafeResponse(...)` directly skips `response_model`:**
+   When a path operation returns a `Response` instance directly (`FrameSafeResponse(...)`), FastAPI treats it as a pre-built response and skips `response_model` validation and response filtering.
+3. **Why `default_response_class=FrameSafeResponse` alone is not enough:**
+   Setting `FastAPI(default_response_class=FrameSafeResponse)` (or `@app.get(..., response_class=FrameSafeResponse)`) still sends raw return values through FastAPI's `serialize_response` / `jsonable_encoder` *before* `FrameSafeResponse.render()` runs. Depending on your FastAPI version, a raw `DataFrame` either raises `ValueError` / `PydanticSerializationError` (e.g. FastAPI 0.100–0.162) or returns a `200` column-oriented dict rather than FrameSafe's strict record list (FastAPI 0.168+). Use `install(app)` (or return `FrameSafeResponse(...)` / `serialize(...)`) instead.
 
 ## FrameSafe vs. Pandas `DataFrame.to_json()`
 

@@ -64,8 +64,9 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 
 Requires `pip install "framesafe[fastapi]"`. Also lazily exported as `framesafe.FrameSafeResponse`.
 
-- Returning a `FrameSafeResponse` instance directly from a FastAPI route bypasses `response_model` validation and `jsonable_encoder`.
-- Passing `default_response_class=FrameSafeResponse` to `FastAPI(...)` does **not** bypass `jsonable_encoder` for non-`Response` return values.
+- `install(app, policy=None) -> app`: Attaches instance-scoped FrameSafe conversion to a `FastAPI` app or `APIRouter` (and its included routers) without global monkey-patching. Endpoints can return raw DataFrames, Series, NumPy arrays, or mixed dicts directly while preserving `response_model` validation and response filtering (`include`, `exclude`, `exclude_none`, `exclude_unset`, `by_alias`).
+- `FrameSafeResponse(content, status_code=200, ..., *, policy=None, inf_mode=None)`: Direct `JSONResponse` subclass. Returning a `FrameSafeResponse` instance directly from a FastAPI route bypasses `response_model` validation and `jsonable_encoder`.
+- Passing `default_response_class=FrameSafeResponse` to `FastAPI(...)` does **not** bypass FastAPI's `serialize_response` / `jsonable_encoder` for non-`Response` return values (older FastAPI releases raise `ValueError` / `PydanticSerializationError` on raw DataFrames, while newer FastAPI 0.168+ releases serialize a column-oriented dict rather than FrameSafe's record list); prefer `install(app)`.
 
 ---
 

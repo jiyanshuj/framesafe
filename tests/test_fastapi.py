@@ -10,17 +10,33 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI, Response
+from fastapi.exceptions import ResponseValidationError
+from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from framesafe import FrameSafeResponse as LazyFrameSafeResponse
 from framesafe import SerializationPolicy
-from framesafe.integrations.fastapi import FrameSafeResponse
+from framesafe.exceptions import MaxOutputSizeExceededError, NonFiniteValueError
+from framesafe.integrations.fastapi import FrameSafeResponse, install
 
 
 class _StrictModel(BaseModel):
     expected_only: int
+
+
+class _RowModel(BaseModel):
+    id: int
+    score: float | None = None
+    extra_secret: str | None = None
+
+
+class _AliasedModel(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, from_attributes=True)
+
+    user_name: str = Field(alias="userName")
+    optional_note: str | None = None
 
 
 def test_fastapi_direct_framesafe_response() -> None:
@@ -114,9 +130,201 @@ def test_default_response_class_limitation_with_raw_dataframe() -> None:
     client = TestClient(app)
     assert client.get("/plain-dict").json() == {"ok": True}
 
-    # FastAPI runs jsonable_encoder on raw return values before render() is called.
+    # Without install(), FastAPI runs its built-in encoder before render():
+    # older versions raise ValueError; newer versions return a non-record shape.
+    try:
+        resp = client.get("/raw-df")
+    except ValueError:
+        pass
+    else:
+        assert resp.json() != [{"a": 1}, {"a": 2}]
+
+
+def test_install_routes_before_and_after_and_included_routers() -> None:
+    app = FastAPI()
+
+    @app.get("/before-df")
+    def before_df() -> Any:
+        return pd.DataFrame(
+            {
+                "id": [np.int64(1), np.int64(2)],
+                "score": pd.Series([0.1, np.nan], dtype="float32"),
+            }
+        )
+
+    sub_before = APIRouter(prefix="/sub-before")
+
+    @sub_before.get("/arr")
+    async def sub_before_arr() -> Any:
+        return {"arr": np.array([0.1, 0.2], dtype=np.float32), "inf": np.inf}
+
+    app.include_router(sub_before)
+
+    returned = install(app)
+    assert returned is app
+
+    @app.get("/after-mixed", status_code=201)
+    async def after_mixed(response: Response) -> Any:
+        response.headers["X-FrameSafe"] = "installed"
+        return {
+            "df": pd.DataFrame({"x": [1, 2]}),
+            "vec": np.array([10, 20], dtype=np.int64),
+            "ts": pd.Timestamp("2026-01-01T00:00:00Z"),
+        }
+
+    @app.get("/plain-response")
+    def plain_response() -> PlainTextResponse:
+        return PlainTextResponse("ok")
+
+    sub_after = APIRouter(prefix="/sub-after")
+
+    @sub_after.get("/nd")
+    def sub_after_nd() -> Any:
+        return np.array([1, 2, 3], dtype=np.int64)
+
+    app.include_router(sub_after)
+
+    @sub_after.get("/late")
+    def sub_after_late() -> Any:
+        return pd.DataFrame({"k": ["v"]})
+
+    client = TestClient(app)
+
+    resp_df = client.get("/before-df")
+    assert resp_df.status_code == 200
+    assert resp_df.json() == [{"id": 1, "score": 0.1}, {"id": 2, "score": None}]
+
+    resp_sub_before = client.get("/sub-before/arr")
+    assert resp_sub_before.status_code == 200
+    assert resp_sub_before.json() == {"arr": [0.1, 0.2], "inf": None}
+
+    resp_after = client.get("/after-mixed")
+    assert resp_after.status_code == 201
+    assert resp_after.headers["x-framesafe"] == "installed"
+    assert resp_after.json() == {
+        "df": [{"x": 1}, {"x": 2}],
+        "vec": [10, 20],
+        "ts": "2026-01-01T00:00:00+00:00",
+    }
+
+    assert client.get("/plain-response").text == "ok"
+    assert client.get("/sub-after/nd").json() == [1, 2, 3]
+    assert client.get("/sub-after/late").json() == [{"k": "v"}]
+
+
+def test_install_preserves_response_model_validation_and_filtering() -> None:
+    app = FastAPI()
+    install(app)
+
+    @app.get(
+        "/validated-rows",
+        response_model=list[_RowModel],
+        response_model_exclude={"__all__": {"extra_secret"}},
+        response_model_exclude_none=True,
+    )
+    def validated_rows() -> Any:
+        return pd.DataFrame(
+            {
+                "id": [np.int64(1), np.int64(2)],
+                "score": pd.Series([0.1, np.nan], dtype="float32"),
+                "extra_secret": ["s1", "s2"],
+            }
+        )
+
+    @app.get(
+        "/validated-single",
+        response_model=_RowModel,
+        response_model_exclude={"extra_secret"},
+        response_model_exclude_none=True,
+    )
+    def validated_single() -> Any:
+        return {"id": np.int64(7), "score": np.float32(0.2), "extra_secret": "hide"}
+
+    @app.get("/invalid-rows", response_model=list[_RowModel])
+    def invalid_rows() -> Any:
+        return pd.DataFrame({"wrong_column": [1]})
+
+    @app.get(
+        "/pydantic-unset-and-alias",
+        response_model=_AliasedModel,
+        response_model_exclude_unset=True,
+        response_model_by_alias=True,
+    )
+    def pydantic_unset_and_alias() -> _AliasedModel:
+        return _AliasedModel(userName="Alice")
+
+    class _OrmRow:
+        def __init__(self, user_name: str, optional_note: str) -> None:
+            self.user_name = user_name
+            self.optional_note = optional_note
+
+    @app.get("/orm-from-attributes", response_model=_AliasedModel)
+    def orm_from_attributes() -> Any:
+        return _OrmRow("Bob", "present")
+
+    client = TestClient(app)
+
+    ok_resp = client.get("/validated-rows")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == [{"id": 1, "score": 0.1}, {"id": 2}]
+
+    single_resp = client.get("/validated-single")
+    assert single_resp.status_code == 200
+    assert single_resp.json() == {"id": 7, "score": 0.2}
+
+    with pytest.raises(ResponseValidationError):
+        client.get("/invalid-rows")
+
+    alias_resp = client.get("/pydantic-unset-and-alias")
+    assert alias_resp.status_code == 200
+    assert alias_resp.json() == {"userName": "Alice"}
+
+    orm_resp = client.get("/orm-from-attributes")
+    assert orm_resp.status_code == 200
+    assert orm_resp.json() == {"userName": "Bob", "optional_note": "present"}
+
+
+def test_install_policy_isolation_and_reinstall() -> None:
+    strict_app = FastAPI()
+    other_app = FastAPI()
+
+    install(
+        strict_app, policy=SerializationPolicy(inf_mode="error", max_output_bytes=64)
+    )
+
+    @strict_app.get("/inf")
+    def strict_inf() -> Any:
+        return {"v": np.inf}
+
+    @strict_app.get("/too-big")
+    def strict_too_big() -> Any:
+        return {"payload": "x" * 200}
+
+    # Re-install with a relaxed policy updates routes without double-wrapping.
+    relaxed_app = FastAPI()
+
+    @relaxed_app.get("/big")
+    def relaxed_big() -> Any:
+        return {"v": np.float32(0.2)}
+
+    install(relaxed_app, policy=SerializationPolicy(max_output_bytes=4))
+    install(relaxed_app, policy=SerializationPolicy(js_safe_integers="stringify"))
+
+    @other_app.get("/raw-np")
+    def other_raw_np() -> Any:
+        return {"val": np.float32(0.1)}
+
+    strict_client = TestClient(strict_app)
+    with pytest.raises(NonFiniteValueError):
+        strict_client.get("/inf")
+    with pytest.raises(MaxOutputSizeExceededError):
+        strict_client.get("/too-big")
+
+    assert TestClient(relaxed_app).get("/big").json() == {"v": 0.2}
+
+    # Uninstalled FastAPI app is untouched (no global monkey-patching).
     with pytest.raises(ValueError):
-        client.get("/raw-df")
+        TestClient(other_app).get("/raw-np")
 
 
 def test_lazy_export_and_optional_dependency_import_error(

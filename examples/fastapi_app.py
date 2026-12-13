@@ -5,20 +5,23 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI
+from pydantic import BaseModel
 
-from framesafe import serialize
-from framesafe.integrations.fastapi import FrameSafeResponse
+from framesafe.integrations.fastapi import FrameSafeResponse, install
 
 app = FastAPI(title="FrameSafe Analytics API")
+install(app)
+
+
+class MetricRow(BaseModel):
+    metric: str
+    value: float | None = None
+    sampled_at: str | None = None
 
 
 @app.get("/metrics")
-def get_metrics() -> FrameSafeResponse:
-    """Return a FrameSafeResponse directly for DataFrame and NumPy payloads.
-
-    Note: Returning a Response instance directly bypasses FastAPI's
-    response_model validation and jsonable_encoder.
-    """
+def get_metrics():
+    """Return a DataFrame and NumPy array directly after calling install(app)."""
     df = pd.DataFrame(
         {
             "metric": ["precision", "recall", "f1"],
@@ -30,11 +33,22 @@ def get_metrics() -> FrameSafeResponse:
             ],
         }
     )
-    return FrameSafeResponse({"metrics": df, "counts": np.array([100, 95, 97])})
+    return {"metrics": df, "counts": np.array([100, 95, 97])}
 
 
-@app.get("/metrics-validated")
-def get_metrics_validated() -> dict[str, object]:
-    """Use serialize() if you want FastAPI response_model validation."""
-    df = pd.DataFrame({"metric": ["accuracy"], "value": [0.97]})
-    return serialize({"metrics": df})
+@app.get("/metrics-validated", response_model=list[MetricRow])
+def get_metrics_validated():
+    """Response models still validate and filter FrameSafe-converted outputs."""
+    return pd.DataFrame(
+        {
+            "metric": ["accuracy"],
+            "value": pd.Series([0.97], dtype="float32"),
+            "sampled_at": [pd.Timestamp("2026-06-01T00:10:00Z")],
+        }
+    )
+
+
+@app.get("/metrics-manual")
+def get_metrics_manual() -> FrameSafeResponse:
+    """Direct FrameSafeResponse still works on individual endpoints."""
+    return FrameSafeResponse({"counts": np.array([1, 2, 3])})
