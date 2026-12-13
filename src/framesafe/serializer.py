@@ -7,7 +7,9 @@ from typing import Any
 
 from .config import (
     DEFAULT_POLICY,
+    BytesMode,
     DatetimeMode,
+    DecimalMode,
     Float32Mode,
     InfinityMode,
     JsIntegerMode,
@@ -31,6 +33,8 @@ def _resolve_policy(
     datetime_mode: DatetimeMode | None,
     js_safe_integers: JsIntegerMode | None,
     float32_mode: Float32Mode | None,
+    decimal_mode: DecimalMode | None,
+    bytes_mode: BytesMode | None,
     max_depth: int | None,
     max_objects: int | None,
     max_output_bytes: int | None,
@@ -42,6 +46,8 @@ def _resolve_policy(
         and datetime_mode is None
         and js_safe_integers is None
         and float32_mode is None
+        and decimal_mode is None
+        and bytes_mode is None
         and max_depth is None
         and max_objects is None
         and max_output_bytes is None
@@ -57,6 +63,9 @@ def _resolve_policy(
             js_safe_integers if js_safe_integers is not None else base.js_safe_integers
         ),
         float32_mode=(float32_mode if float32_mode is not None else base.float32_mode),
+        decimal_mode=(decimal_mode if decimal_mode is not None else base.decimal_mode),
+        bytes_mode=bytes_mode if bytes_mode is not None else base.bytes_mode,
+        type_handlers=base.type_handlers,
         max_depth=max_depth if max_depth is not None else base.max_depth,
         max_objects=max_objects if max_objects is not None else base.max_objects,
         max_output_bytes=(
@@ -120,6 +129,8 @@ def serialize(
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
     float32_mode: Float32Mode | None = None,
+    decimal_mode: DecimalMode | None = None,
+    bytes_mode: BytesMode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -131,6 +142,8 @@ def serialize(
         datetime_mode,
         js_safe_integers,
         float32_mode,
+        decimal_mode,
+        bytes_mode,
         max_depth,
         max_objects,
         None,
@@ -147,6 +160,8 @@ def to_json_compatible(
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
     float32_mode: Float32Mode | None = None,
+    decimal_mode: DecimalMode | None = None,
+    bytes_mode: BytesMode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -159,6 +174,8 @@ def to_json_compatible(
         datetime_mode=datetime_mode,
         js_safe_integers=js_safe_integers,
         float32_mode=float32_mode,
+        decimal_mode=decimal_mode,
+        bytes_mode=bytes_mode,
         max_depth=max_depth,
         max_objects=max_objects,
     )
@@ -173,6 +190,8 @@ def inspect(
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
     float32_mode: Float32Mode | None = None,
+    decimal_mode: DecimalMode | None = None,
+    bytes_mode: BytesMode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -191,6 +210,8 @@ def inspect(
         datetime_mode,
         js_safe_integers,
         float32_mode,
+        decimal_mode,
+        bytes_mode,
         max_depth,
         max_objects,
         None,
@@ -217,6 +238,8 @@ def serialize_with_report(
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
     float32_mode: Float32Mode | None = None,
+    decimal_mode: DecimalMode | None = None,
+    bytes_mode: BytesMode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -233,6 +256,8 @@ def serialize_with_report(
         datetime_mode,
         js_safe_integers,
         float32_mode,
+        decimal_mode,
+        bytes_mode,
         max_depth,
         max_objects,
         None,
@@ -259,6 +284,8 @@ def dumps(
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
     float32_mode: Float32Mode | None = None,
+    decimal_mode: DecimalMode | None = None,
+    bytes_mode: BytesMode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_output_bytes: int | None = None,
@@ -273,6 +300,8 @@ def dumps(
         datetime_mode,
         js_safe_integers,
         float32_mode,
+        decimal_mode,
+        bytes_mode,
         max_depth,
         max_objects,
         max_output_bytes,

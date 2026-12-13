@@ -31,6 +31,10 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 - `datetime_mode`: `"iso"` (default) or `"epoch_ms"` (`datetime.time` and timedelta types always use ISO 8601).
 - `js_safe_integers`: `"allow"` (default), `"error"`, or `"stringify"` for integers outside `[-9007199254740991, 9007199254740991]`.
 - `float32_mode`: `"shortest"` (default) for shortest round-trip decimal representation or `"widen"` for direct `float64` widening.
+- `decimal_mode`: `"str"` (default) or `"float"` for `decimal.Decimal` values.
+- `bytes_mode`: `"base64"` (default) or `"error"` for `bytes`, `bytearray`, and `np.bytes_`.
+- `type_handlers`: Optional mapping of custom types to converter functions (outputs still pass through all safety checks).
+- `register_type(cls, fn, *, policy=None)`: Register a custom converter globally or return an updated `SerializationPolicy`.
 - `max_depth`: Maximum container nesting depth (default `128`).
 - `max_objects`: Optional opt-in cap on visited objects/cells (`None` by default, unbounded; set e.g. `max_objects=1_000_000` as a guard for untrusted inputs).
 - `max_output_bytes`: Optional UTF-8 byte cap enforced by `dumps()` (default `None`).
@@ -52,6 +56,7 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 | `FS009` | `error` | Resource limit exceeded (`max_depth` / `max_objects`) |
 | `FS010` | `error` | Extended-precision NumPy float precision loss or overflow |
 | `FS011` | `warning` | `float32`/`float16` widened to `float64` (`float32_mode="widen"`) |
+| `FS012` | `info` | Built-in extended or custom-registered type converted |
 
 ---
 

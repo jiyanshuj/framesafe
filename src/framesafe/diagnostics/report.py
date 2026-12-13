@@ -86,6 +86,7 @@ class DiagnosticReport:
     issues: tuple[DiagnosticIssue, ...]
     transformations: TransformationSummary
     dtypes: dict[str, int] = field(default_factory=dict)
+    converted_types: dict[str, int] = field(default_factory=dict)
     truncated: bool = False
     _has_errors: bool | None = field(default=None, repr=False)
 
@@ -120,6 +121,7 @@ class DiagnosticReport:
             "info_count": len(self.infos),
             "truncated": self.truncated,
             "dtypes": dict(self.dtypes),
+            "converted_types": dict(self.converted_types),
             "transformations": self.transformations.to_dict(),
             "issues": [issue.to_dict() for issue in self.issues],
         }
@@ -202,6 +204,7 @@ class DiagnosticCollector:
         self.truncated = False
         self.has_errors = False
         self.dtypes: dict[str, int] = {}
+        self.converted_types: dict[str, int] = {}
 
         # Transformation / loss counters
         self.nan_to_null = 0
@@ -220,6 +223,9 @@ class DiagnosticCollector:
     def record_dtype(self, dtype: object) -> None:
         key = str(dtype)
         self.dtypes[key] = self.dtypes.get(key, 0) + 1
+
+    def record_converted_type(self, type_name: str, count: int = 1) -> None:
+        self.converted_types[type_name] = self.converted_types.get(type_name, 0) + count
 
     def add_issue(
         self,
@@ -313,6 +319,7 @@ class DiagnosticCollector:
             issues=issues,
             transformations=summary,
             dtypes=dict(self.dtypes),
+            converted_types=dict(self.converted_types),
             truncated=self.truncated,
             _has_errors=self.has_errors,
         )

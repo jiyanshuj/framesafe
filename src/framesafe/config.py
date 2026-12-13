@@ -1,15 +1,19 @@
-"""Configuration and serialization policies for FrameSafe."""
+"""Configuration, serialization policies, and custom type handler registry."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import Any, Literal, overload
 
 InfinityMode = Literal["null", "error", "string"]
 MissingMode = Literal["null", "error"]
 DatetimeMode = Literal["iso", "epoch_ms"]
 JsIntegerMode = Literal["allow", "error", "stringify"]
 Float32Mode = Literal["shortest", "widen"]
+DecimalMode = Literal["str", "float"]
+BytesMode = Literal["base64", "error"]
 
 JS_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
@@ -18,6 +22,10 @@ _VALID_NAN_MODES = frozenset({"null", "error"})
 _VALID_DATETIME_MODES = frozenset({"iso", "epoch_ms"})
 _VALID_JS_INT_MODES = frozenset({"allow", "error", "stringify"})
 _VALID_FLOAT32_MODES = frozenset({"shortest", "widen"})
+_VALID_DECIMAL_MODES = frozenset({"str", "float"})
+_VALID_BYTES_MODES = frozenset({"base64", "error"})
+
+_GLOBAL_TYPE_HANDLERS: dict[type[Any], Callable[[Any], Any]] = {}
 
 
 def _validate_positive_int(value: int | None, name: str) -> None:
@@ -25,6 +33,23 @@ def _validate_positive_int(value: int | None, name: str) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"Invalid {name} {value!r}. Expected an integer >= 1.")
+
+
+def _validate_type_handlers(
+    handlers: Mapping[type[Any], Callable[[Any], Any]] | None,
+) -> MappingProxyType[type[Any], Callable[[Any], Any]] | None:
+    if handlers is None:
+        return None
+    validated: dict[type[Any], Callable[[Any], Any]] = {}
+    for cls, fn in handlers.items():
+        if not isinstance(cls, type):
+            raise TypeError(
+                f"type_handlers keys must be types, got {type(cls).__name__!r}."
+            )
+        if not callable(fn):
+            raise TypeError(f"type_handlers[{cls.__name__}] must be callable.")
+        validated[cls] = fn
+    return MappingProxyType(validated)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +68,11 @@ class SerializationPolicy:
         float32_mode: How to convert ``float32`` / ``float16`` values
             (``"shortest"`` for shortest round-trip decimal or ``"widen"`` for
             direct ``float64`` widening).
+        decimal_mode: How to convert ``decimal.Decimal`` (``"str"`` or ``"float"``).
+        bytes_mode: How to convert ``bytes`` / ``bytearray`` / ``np.bytes_``
+            (``"base64"`` or ``"error"``).
+        type_handlers: Optional mapping of custom types to conversion callables
+            whose outputs remain subject to all FrameSafe safety policies.
         max_depth: Maximum container nesting depth allowed before raising
             ``MaxDepthExceededError`` (default ``128``).
         max_objects: Optional opt-in maximum number of visited values/cells
@@ -57,6 +87,9 @@ class SerializationPolicy:
     datetime_mode: DatetimeMode = "iso"
     js_safe_integers: JsIntegerMode = "allow"
     float32_mode: Float32Mode = "shortest"
+    decimal_mode: DecimalMode = "str"
+    bytes_mode: BytesMode = "base64"
+    type_handlers: Mapping[type[Any], Callable[[Any], Any]] | None = None
     max_depth: int = 128
     max_objects: int | None = None
     max_output_bytes: int | None = None
@@ -86,9 +119,73 @@ class SerializationPolicy:
                 f"Invalid float32_mode {self.float32_mode!r}. "
                 "Expected 'shortest' or 'widen'."
             )
+        if self.decimal_mode not in _VALID_DECIMAL_MODES:
+            raise ValueError(
+                f"Invalid decimal_mode {self.decimal_mode!r}. "
+                "Expected 'str' or 'float'."
+            )
+        if self.bytes_mode not in _VALID_BYTES_MODES:
+            raise ValueError(
+                f"Invalid bytes_mode {self.bytes_mode!r}. Expected 'base64' or 'error'."
+            )
+        object.__setattr__(
+            self, "type_handlers", _validate_type_handlers(self.type_handlers)
+        )
         _validate_positive_int(self.max_depth, "max_depth")
         _validate_positive_int(self.max_objects, "max_objects")
         _validate_positive_int(self.max_output_bytes, "max_output_bytes")
+
+
+@overload
+def register_type(
+    cls: type[Any], fn: Callable[[Any], Any], *, policy: None = None
+) -> Callable[[Any], Any]: ...
+
+
+@overload
+def register_type(
+    cls: type[Any], fn: Callable[[Any], Any], *, policy: SerializationPolicy
+) -> SerializationPolicy: ...
+
+
+def register_type(
+    cls: type[Any],
+    fn: Callable[[Any], Any],
+    *,
+    policy: SerializationPolicy | None = None,
+) -> Callable[[Any], Any] | SerializationPolicy:
+    """Register a custom type converter globally or onto a ``SerializationPolicy``.
+
+    When ``policy`` is omitted, registers ``cls -> fn`` in the global FrameSafe
+    registry and returns ``fn`` (usable as a decorator or direct call). When
+    ``policy`` is provided, returns a new ``SerializationPolicy`` with ``cls``
+    added without mutating global state.
+    """
+    if not isinstance(cls, type):
+        raise TypeError(f"cls must be a type, got {type(cls).__name__!r}.")
+    if not callable(fn):
+        raise TypeError("handler must be callable.")
+    if policy is not None:
+        merged = dict(policy.type_handlers) if policy.type_handlers else {}
+        merged[cls] = fn
+        return replace(policy, type_handlers=merged)
+    _GLOBAL_TYPE_HANDLERS[cls] = fn
+    return fn
+
+
+def unregister_type(cls: type[Any]) -> None:
+    """Remove a custom type converter from the global registry if present."""
+    _GLOBAL_TYPE_HANDLERS.pop(cls, None)
+
+
+def clear_registered_types() -> None:
+    """Clear all globally registered custom type converters."""
+    _GLOBAL_TYPE_HANDLERS.clear()
+
+
+def get_registered_types() -> Mapping[type[Any], Callable[[Any], Any]]:
+    """Return a read-only view of globally registered custom type converters."""
+    return MappingProxyType(_GLOBAL_TYPE_HANDLERS)
 
 
 DEFAULT_POLICY = SerializationPolicy()

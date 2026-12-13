@@ -91,12 +91,12 @@ def test_inspect_privacy_opt_in_include_values() -> None:
 
 
 def test_inspect_max_issues_truncation_and_resource_errors() -> None:
-    payload = {"a": {1, 2}, "b": b"bytes", "c": 1 + 2j, "d": float("nan")}
+    payload = {"a": object(), "b": lambda: 1, "c": 1 + 2j, "d": float("nan")}
     report = inspect(payload, max_issues=2)
     assert len(report.issues) == 2
     assert report.truncated is True
 
-    truncated_err = inspect({"warning": float("nan"), "bad": {1, 2}}, max_issues=1)
+    truncated_err = inspect({"warning": float("nan"), "bad": 1 + 2j}, max_issues=1)
     assert truncated_err.truncated is True
     assert truncated_err.is_serializable is False
 
@@ -149,7 +149,7 @@ def test_serialize_with_report_matches_serialize_and_inspect() -> None:
     assert result.report.transformations.dropped_index_labels == 3
 
     with pytest.raises(UnsupportedTypeError):
-        serialize_with_report({"bad": {1, 2}})
+        serialize_with_report({"bad": 1 + 2j})
 
 
 def test_inspect_numpy_ndarray_unsafe_js_int_and_policy_parity() -> None:

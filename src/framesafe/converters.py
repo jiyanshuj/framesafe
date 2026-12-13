@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import datetime
+import decimal
+import enum
 import math
+import pathlib
+import sys
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy
+from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy, get_registered_types
 from .diagnostics.report import DiagnosticCollector, Severity
 from .exceptions import (
     ExtendedPrecisionFloatError,
@@ -331,6 +339,86 @@ def _record_temporal(
     )
 
 
+def _find_custom_handler(
+    value: Any, policy: SerializationPolicy
+) -> Callable[[Any], Any] | None:
+    """Look up a policy-local or globally registered handler for ``value``."""
+    val_type = type(value)
+    if policy.type_handlers:
+        exact = policy.type_handlers.get(val_type)
+        if exact is not None:
+            return exact
+        for cls, fn in policy.type_handlers.items():
+            if isinstance(value, cls):
+                return fn
+    global_handlers = get_registered_types()
+    if global_handlers:
+        exact = global_handlers.get(val_type)
+        if exact is not None:
+            return exact
+        for cls, fn in global_handlers.items():
+            if isinstance(value, cls):
+                return fn
+    return None
+
+
+def _record_converted_type(
+    state: _TraversalState,
+    type_name: str,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+    emit_issue: bool = True,
+) -> None:
+    collector = state.collector
+    if collector is None:
+        return
+    collector.record_converted_type(type_name)
+    if emit_issue:
+        collector.add_issue(
+            code="FS012",
+            severity="info",
+            title="Converted extended type",
+            message=f"Converted '{type_name}' to JSON-compatible output.",
+            path=path,
+            suggestion="Verify API consumers expect this converted representation.",
+            column=column,
+            row=row,
+            dtype=dtype or type_name,
+            group_key=f"converted:{column or _container_group(path)}:{type_name}",
+        )
+
+
+def _convert_decimal(
+    value: decimal.Decimal,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> str | float | None:
+    if value.is_nan():
+        _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+        return None
+    if value.is_infinite():
+        inf_val = float("-inf") if value.is_signed() else float("inf")
+        return _record_infinity(
+            inf_val, state, path, column=column, row=row, dtype=dtype
+        )
+    _record_converted_type(state, "Decimal", path, column=column, row=row, dtype=dtype)
+    if state.policy.decimal_mode == "float":
+        py_float = float(value)
+        if math.isinf(py_float):
+            return _record_infinity(
+                py_float, state, path, column=column, row=row, dtype=dtype
+            )
+        return py_float
+    return str(value)
+
+
 def _convert_scalar_with_state(
     value: Any,
     state: _TraversalState,
@@ -343,6 +431,41 @@ def _convert_scalar_with_state(
     policy = state.policy
     if value is None:
         return None
+
+    # Handle Enum before int/str because IntEnum/StrEnum subclass primitives.
+    if isinstance(value, enum.Enum):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return _convert_scalar_with_state(
+            value.value, state, path, column=column, row=row, dtype=dtype
+        )
+
+    if isinstance(value, (uuid.UUID, pathlib.PurePath)):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        type_name = "UUID" if isinstance(value, uuid.UUID) else "Path"
+        _record_converted_type(
+            state, type_name, path, column=column, row=row, dtype=dtype
+        )
+        return str(value)
+
+    if isinstance(value, decimal.Decimal):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        return _convert_decimal(value, state, path, column=column, row=row, dtype=dtype)
+
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        if policy.bytes_mode == "error":
+            return _UNSUPPORTED
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return base64.b64encode(bytes(value)).decode("ascii")
 
     if value is pd.NA or value is pd.NaT or isinstance(value, _NAT_TYPE):
         _record_missing(value, state, path, column=column, row=row, dtype=dtype)
@@ -780,6 +903,43 @@ def _convert_with_state(
     dtype: str | None = None,
 ) -> Any:
     state.tick(path)
+
+    custom_handler = _find_custom_handler(value, state.policy)
+    if custom_handler is not None:
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            converted_custom = custom_handler(value)
+            return _convert_with_state(
+                converted_custom,
+                state,
+                path,
+                depth + 1,
+                column=column,
+                row=row,
+                dtype=dtype,
+            )
+        finally:
+            state.seen.remove(obj_id)
+
+    if isinstance(value, enum.Enum):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return _convert_with_state(
+            value.value, state, path, depth + 1, column=column, row=row, dtype=dtype
+        )
+
     scalar = _convert_scalar_with_state(
         value, state, path, column=column, row=row, dtype=dtype
     )
@@ -787,6 +947,9 @@ def _convert_with_state(
         return scalar
 
     if isinstance(value, np.ndarray):
+        _record_converted_type(
+            state, "ndarray", path, dtype=str(value.dtype), emit_issue=False
+        )
         if (value.ndim > 0 or value.dtype.kind == "O") and not _check_depth(
             depth + 1, state, path
         ):
@@ -805,6 +968,7 @@ def _convert_with_state(
         return _convert_ndarray_inner(value, state, path, depth)
 
     if isinstance(value, pd.DataFrame):
+        _record_converted_type(state, "DataFrame", path, emit_issue=False)
         if not _check_depth(depth + 1, state, path):
             return None
         obj_id = id(value)
@@ -818,6 +982,9 @@ def _convert_with_state(
             state.seen.remove(obj_id)
 
     if isinstance(value, (pd.Series, pd.Index, pd.Categorical)):
+        _record_converted_type(
+            state, type(value).__name__, path, dtype=str(value.dtype), emit_issue=False
+        )
         if not _check_depth(depth + 1, state, path):
             return None
         obj_id = id(value)
@@ -884,6 +1051,65 @@ def _convert_with_state(
                 for idx, item in enumerate(value)
             ]
             return items if state.build_output else None
+        finally:
+            state.seen.remove(obj_id)
+
+    if isinstance(value, (set, frozenset)):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        try:
+            ordered = sorted(value)
+        except TypeError:
+            ordered = list(value)
+        items = [
+            _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
+            for idx, item in enumerate(ordered)
+        ]
+        return items if state.build_output else None
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            dc_dict = {
+                f.name: getattr(value, f.name) for f in dataclasses.fields(value)
+            }
+            return _convert_dict(dc_dict, state, path, depth)
+        finally:
+            state.seen.remove(obj_id)
+
+    pydantic_mod = sys.modules.get("pydantic")
+    if pydantic_mod is not None and isinstance(value, pydantic_mod.BaseModel):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            if state.policy.decimal_mode == "str":
+                try:
+                    dumped = value.model_dump(mode="json")
+                except Exception:
+                    dumped = value.model_dump()
+            else:
+                dumped = value.model_dump()
+            return _convert_with_state(dumped, state, path, depth + 1)
         finally:
             state.seen.remove(obj_id)
 

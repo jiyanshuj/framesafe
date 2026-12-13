@@ -10,9 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `float32_mode` policy option (`"shortest"` default, or `"widen"`) converting `np.float32`/`np.float16` scalars, arrays, and DataFrame/Series columns using shortest round-trip decimal representation, plus Doctor code `FS011` flagging widened `float32`/`float16` values when `float32_mode="widen"`.
+- Built-in support for `UUID`, `Decimal` (`decimal_mode="str"` default or `"float"`), `Enum`, `set`/`frozenset`, `dataclass`, `pathlib.Path`, `bytes`/`bytearray`/`np.bytes_` (`bytes_mode="base64"` default or `"error"`), and Pydantic v2 `BaseModel` (when already imported, no hard dependency).
+- Custom type hook via `SerializationPolicy(type_handlers=...)` and `register_type()` / `unregister_type()` / `clear_registered_types()`, with all handler outputs routed through FrameSafe's safety policies.
+- `DiagnosticReport.converted_types` and Doctor code `FS012` reporting converted types in addition to failures.
 
 ### Changed
 
+- `bytes`, `np.bytes_`, `set`, `frozenset`, `UUID`, `Decimal`, `Enum`, `dataclass`, `Path`, and Pydantic `BaseModel` now serialize by default instead of raising `UnsupportedTypeError` (use `bytes_mode="error"` to reject binary payloads).
 - `np.float32` and `np.float16` now default to `float32_mode="shortest"` (e.g., `np.float32(0.1)` serializes as `0.1` instead of `0.10000000149011612`); pass `float32_mode="widen"` for the previous behavior.
 - `SerializationPolicy.max_objects` now defaults to `None` (unbounded) so large DataFrames (such as 250k+ or 1M rows) serialize without failing; pass `max_objects=...` as an opt-in safety limit for untrusted inputs.
 

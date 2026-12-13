@@ -189,6 +189,13 @@ def test_serialization_policy_configuration_and_validation() -> None:
         SerializationPolicy(inf_mode="drop")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid nan_mode"):
         SerializationPolicy(nan_mode="drop")  # type: ignore[arg-type]
+    assert SerializationPolicy(decimal_mode="float").decimal_mode == "float"
+    assert SerializationPolicy(bytes_mode="error").bytes_mode == "error"
+
+    with pytest.raises(ValueError, match="Invalid decimal_mode"):
+        SerializationPolicy(decimal_mode="int")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid bytes_mode"):
+        SerializationPolicy(bytes_mode="hex")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid datetime_mode"):
         SerializationPolicy(datetime_mode="rfc")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid max_depth"):
@@ -282,9 +289,6 @@ def test_js_safe_integer_modes_and_resource_limits() -> None:
     [
         (1 + 2j, "complex"),
         (np.complex128(1 + 2j), "complex128"),
-        ({1, 2, 3}, "set"),
-        (b"raw-bytes", "bytes"),
-        (np.bytes_(b"np-bytes"), "bytes_"),
         (_CustomObject(), "_CustomObject"),
     ],
 )
@@ -301,6 +305,13 @@ def test_unsupported_types_raise_descriptive_error(
     assert isinstance(err, FrameSafeError)
     assert expected_type in str(err)
     assert "$['outer'][0]['inner']" in str(err)
+
+
+def test_bytes_mode_error_rejects_bytes() -> None:
+    with pytest.raises(UnsupportedTypeError, match="bytes"):
+        serialize(b"raw-bytes", bytes_mode="error")
+    with pytest.raises(UnsupportedTypeError, match="bytes_"):
+        serialize(np.bytes_(b"np-bytes"), bytes_mode="error")
 
 
 def test_unsupported_dict_key_and_dataframe_cell() -> None:
