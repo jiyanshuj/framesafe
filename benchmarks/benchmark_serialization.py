@@ -1,11 +1,8 @@
 """Reproducible serialization benchmarks for FrameSafe.
 
-Compares execution time and peak traced memory allocation across:
-- framesafe.serialize(df)
-- framesafe.dumps(df)
-- pandas DataFrame.to_json(orient="records", date_format="iso")
-- stdlib json.dumps(df.to_dict(orient="records"), allow_nan=False) (finite data only)
-- orjson.dumps(framesafe.serialize(df)) (when orjson is installed)
+Measures wall-clock time and peak traced Python memory separately across
+homogeneous (finite numeric/string) and realistic (NA, NaN, inf, tz Timestamp)
+DataFrames.
 """
 
 from __future__ import annotations
@@ -27,7 +24,7 @@ except ImportError:  # pragma: no cover
     orjson = None  # type: ignore[assignment]
 
 
-def _make_clean_df(rows: int) -> pd.DataFrame:
+def _make_homogeneous_df(rows: int) -> pd.DataFrame:
     rng = np.random.default_rng(42)
     return pd.DataFrame(
         {
@@ -59,26 +56,35 @@ def _make_realistic_df(rows: int) -> pd.DataFrame:
     )
 
 
-def _measure(fn: Callable[[], Any], repeats: int = 5) -> tuple[float, float]:
+def _measure_time_ms(fn: Callable[[], Any], repeats: int = 5) -> float:
     fn()  # Warm up
     times: list[float] = []
-    peak_kb = 0.0
     for _ in range(repeats):
-        tracemalloc.start()
         t0 = time.perf_counter()
         fn()
-        elapsed = time.perf_counter() - t0
+        times.append(time.perf_counter() - t0)
+    return min(times) * 1000.0
+
+
+def _measure_peak_kib(fn: Callable[[], Any]) -> float:
+    tracemalloc.start()
+    try:
+        fn()
         _, peak = tracemalloc.get_traced_memory()
+    finally:
         tracemalloc.stop()
-        times.append(elapsed)
-        peak_kb = max(peak_kb, peak / 1024.0)
-    return min(times) * 1000.0, peak_kb
+    return peak / 1024.0
 
 
 def run_suite(title: str, df: pd.DataFrame, *, include_stdlib: bool) -> None:
     print(f"\n=== {title} (rows={len(df)}, cols={len(df.columns)}) ===")
     cases: list[tuple[str, Callable[[], Any]]] = [
         ("framesafe.serialize", lambda: framesafe.serialize(df)),
+        ("framesafe.inspect", lambda: framesafe.inspect(df)),
+        (
+            "framesafe.serialize_with_report",
+            lambda: framesafe.serialize_with_report(df),
+        ),
         ("framesafe.dumps", lambda: framesafe.dumps(df)),
         (
             "pandas.to_json(records, iso)",
@@ -101,14 +107,17 @@ def run_suite(title: str, df: pd.DataFrame, *, include_stdlib: bool) -> None:
         )
 
     for name, fn in cases:
-        ms, peak_kb = _measure(fn)
-        print(f"{name:<34} {ms:8.2f} ms   peak={peak_kb:9.1f} KiB")
+        ms = _measure_time_ms(fn)
+        peak_kib = _measure_peak_kib(fn)
+        print(f"{name:<36} {ms:8.2f} ms   peak={peak_kib:9.1f} KiB")
 
 
 def main() -> None:
     for size in (1_000, 10_000):
         run_suite(
-            "Finite numeric/string DataFrame", _make_clean_df(size), include_stdlib=True
+            "Homogeneous finite DataFrame",
+            _make_homogeneous_df(size),
+            include_stdlib=True,
         )
         run_suite(
             "Realistic DataFrame (NA, NaN, inf, tz Timestamp)",

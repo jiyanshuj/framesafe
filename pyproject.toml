@@ -48,6 +48,7 @@ fastapi = [
 dev = [
     "fastapi>=0.100",
     "httpx>=0.25",
+    "hypothesis>=6.100",
     "pytest>=7.4",
     "ruff>=0.4",
 ]
