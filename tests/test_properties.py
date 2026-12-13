@@ -224,6 +224,8 @@ def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
     st.sampled_from(["iso", "epoch_ms"]),
     st.sampled_from(["allow", "error", "stringify"]),
     st.sampled_from(["shortest", "widen"]),
+    st.sampled_from(["include", "drop", "error"]),
+    st.booleans(),
 )
 @settings(max_examples=20, deadline=None)
 def test_vectorized_fast_path_matches_slow_path_on_random_frames(
@@ -233,13 +235,19 @@ def test_vectorized_fast_path_matches_slow_path_on_random_frames(
     datetime_mode: str,
     js_safe_integers: str,
     float32_mode: str,
+    index_mode: str,
+    with_custom_index: bool,
 ) -> None:
+    if with_custom_index and len(df) > 0:
+        df = df.copy()
+        df.index = pd.Index([f"r{i}" for i in range(len(df))], name="row_key")
     policy = SerializationPolicy(
         inf_mode=inf_mode,  # type: ignore[arg-type]
         nan_mode=nan_mode,  # type: ignore[arg-type]
         datetime_mode=datetime_mode,  # type: ignore[arg-type]
         js_safe_integers=js_safe_integers,  # type: ignore[arg-type]
         float32_mode=float32_mode,  # type: ignore[arg-type]
+        index=index_mode,  # type: ignore[arg-type]
     )
 
     # Compare inspect() (fast vs slow)

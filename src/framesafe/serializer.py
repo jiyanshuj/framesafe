@@ -11,9 +11,11 @@ from .config import (
     DatetimeMode,
     DecimalMode,
     Float32Mode,
+    IndexMode,
     InfinityMode,
     JsIntegerMode,
     MissingMode,
+    MultiIndexMode,
     SerializationPolicy,
 )
 from .converters import convert_value, run_traversal
@@ -35,6 +37,9 @@ def _resolve_policy(
     float32_mode: Float32Mode | None,
     decimal_mode: DecimalMode | None,
     bytes_mode: BytesMode | None,
+    index: IndexMode | None,
+    multiindex_mode: MultiIndexMode | None,
+    multiindex_sep: str | None,
     max_depth: int | None,
     max_objects: int | None,
     max_output_bytes: int | None,
@@ -48,6 +53,9 @@ def _resolve_policy(
         and float32_mode is None
         and decimal_mode is None
         and bytes_mode is None
+        and index is None
+        and multiindex_mode is None
+        and multiindex_sep is None
         and max_depth is None
         and max_objects is None
         and max_output_bytes is None
@@ -65,6 +73,13 @@ def _resolve_policy(
         float32_mode=(float32_mode if float32_mode is not None else base.float32_mode),
         decimal_mode=(decimal_mode if decimal_mode is not None else base.decimal_mode),
         bytes_mode=bytes_mode if bytes_mode is not None else base.bytes_mode,
+        index=index if index is not None else base.index,
+        multiindex_mode=(
+            multiindex_mode if multiindex_mode is not None else base.multiindex_mode
+        ),
+        multiindex_sep=(
+            multiindex_sep if multiindex_sep is not None else base.multiindex_sep
+        ),
         type_handlers=base.type_handlers,
         max_depth=max_depth if max_depth is not None else base.max_depth,
         max_objects=max_objects if max_objects is not None else base.max_objects,
@@ -131,6 +146,9 @@ def serialize(
     float32_mode: Float32Mode | None = None,
     decimal_mode: DecimalMode | None = None,
     bytes_mode: BytesMode | None = None,
+    index: IndexMode | None = None,
+    multiindex_mode: MultiIndexMode | None = None,
+    multiindex_sep: str | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -144,6 +162,9 @@ def serialize(
         float32_mode,
         decimal_mode,
         bytes_mode,
+        index,
+        multiindex_mode,
+        multiindex_sep,
         max_depth,
         max_objects,
         None,
@@ -162,6 +183,9 @@ def to_json_compatible(
     float32_mode: Float32Mode | None = None,
     decimal_mode: DecimalMode | None = None,
     bytes_mode: BytesMode | None = None,
+    index: IndexMode | None = None,
+    multiindex_mode: MultiIndexMode | None = None,
+    multiindex_sep: str | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -176,6 +200,9 @@ def to_json_compatible(
         float32_mode=float32_mode,
         decimal_mode=decimal_mode,
         bytes_mode=bytes_mode,
+        index=index,
+        multiindex_mode=multiindex_mode,
+        multiindex_sep=multiindex_sep,
         max_depth=max_depth,
         max_objects=max_objects,
     )
@@ -192,6 +219,9 @@ def inspect(
     float32_mode: Float32Mode | None = None,
     decimal_mode: DecimalMode | None = None,
     bytes_mode: BytesMode | None = None,
+    index: IndexMode | None = None,
+    multiindex_mode: MultiIndexMode | None = None,
+    multiindex_sep: str | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -212,6 +242,9 @@ def inspect(
         float32_mode,
         decimal_mode,
         bytes_mode,
+        index,
+        multiindex_mode,
+        multiindex_sep,
         max_depth,
         max_objects,
         None,
@@ -240,6 +273,9 @@ def serialize_with_report(
     float32_mode: Float32Mode | None = None,
     decimal_mode: DecimalMode | None = None,
     bytes_mode: BytesMode | None = None,
+    index: IndexMode | None = None,
+    multiindex_mode: MultiIndexMode | None = None,
+    multiindex_sep: str | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -258,6 +294,9 @@ def serialize_with_report(
         float32_mode,
         decimal_mode,
         bytes_mode,
+        index,
+        multiindex_mode,
+        multiindex_sep,
         max_depth,
         max_objects,
         None,
@@ -286,6 +325,9 @@ def dumps(
     float32_mode: Float32Mode | None = None,
     decimal_mode: DecimalMode | None = None,
     bytes_mode: BytesMode | None = None,
+    index: IndexMode | None = None,
+    multiindex_mode: MultiIndexMode | None = None,
+    multiindex_sep: str | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_output_bytes: int | None = None,
@@ -302,6 +344,9 @@ def dumps(
         float32_mode,
         decimal_mode,
         bytes_mode,
+        index,
+        multiindex_mode,
+        multiindex_sep,
         max_depth,
         max_objects,
         max_output_bytes,

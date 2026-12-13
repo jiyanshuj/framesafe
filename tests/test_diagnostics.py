@@ -48,11 +48,14 @@ def test_inspect_aggregates_multiple_issues_without_raising() -> None:
         index=[f"row-{i}" for i in range(15)],
     )
 
-    report = inspect(df)
+    report = inspect(df, index="drop")
     codes = {issue.code for issue in report.issues}
     assert {"FS001", "FS002", "FS003", "FS004", "FS005", "FS006", "FS007"} <= codes
     assert not report.is_serializable
     assert len(report.errors) >= 2  # FS001 + FS004
+
+    dropped_issue = next(i for i in report.issues if i.code == "FS007")
+    assert dropped_issue.severity == "warning"
 
     missing_issue = next(i for i in report.issues if i.code == "FS002")
     assert missing_issue.column == "confidence"
@@ -139,14 +142,31 @@ def test_serialize_with_report_matches_serialize_and_inspect() -> None:
     assert result.data == serialize(df)
     assert result.report == inspected
     assert result.report.is_serializable is True
-    assert result.report.transformations.na_to_null == 1
-    assert result.report.transformations.nan_to_null == 1
-    assert result.report.transformations.nat_to_null == 2
-    assert result.report.transformations.inf_to_null == 1
-    assert result.report.transformations.timestamps_converted == 2
-    assert result.report.transformations.timedeltas_converted == 2
-    assert result.report.transformations.integers_unsafe_for_js == 1
-    assert result.report.transformations.dropped_index_labels == 3
+    assert result.data[0]["row_id"] == "r1"
+    assert result.report.transformations.dropped_index_labels == 0
+
+    dropped_res = serialize_with_report(df, index="drop")
+    assert dropped_res.report == inspect(df, index="drop")
+    assert dropped_res.report.is_serializable is True
+    assert dropped_res.report.transformations.na_to_null == 1
+    assert dropped_res.report.transformations.nan_to_null == 1
+    assert dropped_res.report.transformations.nat_to_null == 2
+    assert dropped_res.report.transformations.inf_to_null == 1
+    assert dropped_res.report.transformations.timestamps_converted == 2
+    assert dropped_res.report.transformations.timedeltas_converted == 2
+    assert dropped_res.report.transformations.integers_unsafe_for_js == 1
+    assert dropped_res.report.transformations.dropped_index_labels == 3
+    fs007_warn = next(i for i in dropped_res.report.issues if i.code == "FS007")
+    assert fs007_warn.severity == "warning"
+
+    err_report = inspect(df, index="error")
+    assert err_report.is_serializable is False
+    fs007_err = next(i for i in err_report.issues if i.code == "FS007")
+    assert fs007_err.severity == "error"
+
+    series_report = inspect(pd.Series([1, 2], index=["a", "b"]))
+    series_fs007 = next(i for i in series_report.issues if i.code == "FS007")
+    assert series_fs007.severity == "warning"
 
     with pytest.raises(UnsupportedTypeError):
         serialize_with_report({"bad": 1 + 2j})

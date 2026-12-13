@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pandas `MultiIndex` column support via `multiindex_mode` (`"join"` default with configurable `multiindex_sep="_"`, or `"nest"` for nested dictionaries) with collision checks across both joined keys and nested paths.
+- Explicit `index` policy (`"include"` default, `"drop"`, or `"error"`) supporting single and `MultiIndex` row indexes (`NonDefaultIndexError` when `"error"`).
 - Production Doctor tooling:
   - CLI command `framesafe check <path>` supporting `.json`, `.csv`, and `.parquet` files with `--format text|json`, `--policy` overrides, and exit code `1` when serialization errors exist (`framesafe.cli` / `[project.scripts]`).
   - Pytest helper `framesafe.testing.assert_json_safe(obj, policy=None)` failing with formatted Doctor diagnostics and resolution suggestions.
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Non-default DataFrame row indexes (single `Index` and `MultiIndex`) are now preserved by default (`index="include"`, omitting unnamed 0-based `RangeIndex(0, n, 1)`), preventing silent index data loss; pass `index="drop"` for the v0.2.0 omission behavior or `index="error"` to reject non-default indexes.
+- Doctor issue `FS007` ("Dropped index labels") is raised from `"info"` to `"warning"` whenever meaningful (non-default) index labels are dropped (`index="drop"` or non-default `Series` index).
 - `bytes`, `np.bytes_`, `set`, `frozenset`, `UUID`, `Decimal`, `Enum`, `dataclass`, `Path`, and Pydantic `BaseModel` now serialize by default instead of raising `UnsupportedTypeError` (use `bytes_mode="error"` to reject binary payloads).
 - `np.float32` and `np.float16` now default to `float32_mode="shortest"` (e.g., `np.float32(0.1)` serializes as `0.1` instead of `0.10000000149011612`); pass `float32_mode="widen"` for the previous behavior.
 - `SerializationPolicy.max_objects` now defaults to `None` (unbounded) so large DataFrames (such as 250k+ or 1M rows) serialize without failing; pass `max_objects=...` as an opt-in safety limit for untrusted inputs.

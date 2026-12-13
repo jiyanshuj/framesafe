@@ -14,6 +14,8 @@ JsIntegerMode = Literal["allow", "error", "stringify"]
 Float32Mode = Literal["shortest", "widen"]
 DecimalMode = Literal["str", "float"]
 BytesMode = Literal["base64", "error"]
+IndexMode = Literal["drop", "include", "error"]
+MultiIndexMode = Literal["join", "nest"]
 
 JS_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
@@ -24,6 +26,8 @@ _VALID_JS_INT_MODES = frozenset({"allow", "error", "stringify"})
 _VALID_FLOAT32_MODES = frozenset({"shortest", "widen"})
 _VALID_DECIMAL_MODES = frozenset({"str", "float"})
 _VALID_BYTES_MODES = frozenset({"base64", "error"})
+_VALID_INDEX_MODES = frozenset({"drop", "include", "error"})
+_VALID_MULTIINDEX_MODES = frozenset({"join", "nest"})
 
 _GLOBAL_TYPE_HANDLERS: dict[type[Any], Callable[[Any], Any]] = {}
 
@@ -71,6 +75,15 @@ class SerializationPolicy:
         decimal_mode: How to convert ``decimal.Decimal`` (``"str"`` or ``"float"``).
         bytes_mode: How to convert ``bytes`` / ``bytearray`` / ``np.bytes_``
             (``"base64"`` or ``"error"``).
+        index: How to handle meaningful (non-default) DataFrame row indexes:
+            ``"include"`` (default, preserves labels in row dicts while omitting
+            unnamed default 0-based ``RangeIndex``), ``"drop"`` (omits index and
+            emits Doctor ``WARNING``), or ``"error"`` (raises ``NonDefaultIndexError``).
+        multiindex_mode: How to represent Pandas ``MultiIndex`` columns:
+            ``"join"`` (default, flattens levels with ``multiindex_sep``) or
+            ``"nest"`` (nests columns into nested dictionaries).
+        multiindex_sep: Separator string used when ``multiindex_mode="join"``
+            (default ``"_"``).
         type_handlers: Optional mapping of custom types to conversion callables
             whose outputs remain subject to all FrameSafe safety policies.
         max_depth: Maximum container nesting depth allowed before raising
@@ -89,6 +102,9 @@ class SerializationPolicy:
     float32_mode: Float32Mode = "shortest"
     decimal_mode: DecimalMode = "str"
     bytes_mode: BytesMode = "base64"
+    index: IndexMode = "include"
+    multiindex_mode: MultiIndexMode = "join"
+    multiindex_sep: str = "_"
     type_handlers: Mapping[type[Any], Callable[[Any], Any]] | None = None
     max_depth: int = 128
     max_objects: int | None = None
@@ -127,6 +143,20 @@ class SerializationPolicy:
         if self.bytes_mode not in _VALID_BYTES_MODES:
             raise ValueError(
                 f"Invalid bytes_mode {self.bytes_mode!r}. Expected 'base64' or 'error'."
+            )
+        if self.index not in _VALID_INDEX_MODES:
+            raise ValueError(
+                f"Invalid index policy {self.index!r}. "
+                "Expected 'drop', 'include', or 'error'."
+            )
+        if self.multiindex_mode not in _VALID_MULTIINDEX_MODES:
+            raise ValueError(
+                f"Invalid multiindex_mode {self.multiindex_mode!r}. "
+                "Expected 'join' or 'nest'."
+            )
+        if not isinstance(self.multiindex_sep, str):
+            raise ValueError(
+                f"Invalid multiindex_sep {self.multiindex_sep!r}. Expected str."
             )
         object.__setattr__(
             self, "type_handlers", _validate_type_handlers(self.type_handlers)

@@ -33,6 +33,9 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 - `float32_mode`: `"shortest"` (default) for shortest round-trip decimal representation or `"widen"` for direct `float64` widening.
 - `decimal_mode`: `"str"` (default) or `"float"` for `decimal.Decimal` values.
 - `bytes_mode`: `"base64"` (default) or `"error"` for `bytes`, `bytearray`, and `np.bytes_`.
+- `index`: `"include"` (default, preserves meaningful/non-default single and `MultiIndex` row indexes in records while omitting unnamed default `0..n-1` `RangeIndex`), `"drop"` (omits index labels and records a Doctor warning), or `"error"` (raises `NonDefaultIndexError`).
+- `multiindex_mode`: `"join"` (default, joins column levels with `multiindex_sep`) or `"nest"` (builds nested dicts).
+- `multiindex_sep`: Separator string used when `multiindex_mode="join"` (default `"_"`).
 - `type_handlers`: Optional mapping of custom types to converter functions (outputs still pass through all safety checks).
 - `register_type(cls, fn, *, policy=None)`: Register a custom converter globally or return an updated `SerializationPolicy`.
 - `max_depth`: Maximum container nesting depth (default `128`).
@@ -56,7 +59,7 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 | `FS004` | `error` | Duplicate DataFrame column or colliding dict/JSON key |
 | `FS005` | `warning` / `error` | Non-finite floats (`+inf`, `-inf`) |
 | `FS006` | `info` | Temporal value converted (`Timestamp`/`datetime`/`timedelta`/`Period`) |
-| `FS007` | `info` | Non-default DataFrame or Series index labels omitted |
+| `FS007` | `warning` / `error` | Meaningful DataFrame or Series index labels omitted (`index='drop'` / `Series` list) or rejected (`index='error'`) |
 | `FS008` | `error` | Circular reference detected |
 | `FS009` | `error` | Resource limit exceeded (`max_depth` / `max_objects`) |
 | `FS010` | `error` | Extended-precision NumPy float precision loss or overflow |
@@ -88,5 +91,6 @@ Requires `pip install "framesafe[fastapi]"`. Also lazily exported as `framesafe.
 - `MaxOutputSizeExceededError(FrameSafeError, ValueError)`
 - `UnsafeIntegerError(FrameSafeError, ValueError)`
 - `ExtendedPrecisionFloatError(FrameSafeError, ValueError)`
+- `NonDefaultIndexError(FrameSafeError, ValueError)`
 
 > **JavaScript Precision Note:** RFC 8259 JSON and FrameSafe preserve full 64-bit integers (`int64` / `uint64`), while JavaScript `JSON.parse()` loses precision beyond `Number.MAX_SAFE_INTEGER` (`9007199254740991`). Use `js_safe_integers="stringify"` or cast 64-bit IDs to strings for browser consumers.
