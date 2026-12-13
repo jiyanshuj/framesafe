@@ -87,6 +87,7 @@ class DiagnosticReport:
     transformations: TransformationSummary
     dtypes: dict[str, int] = field(default_factory=dict)
     truncated: bool = False
+    _has_errors: bool | None = field(default=None, repr=False)
 
     @property
     def errors(self) -> tuple[DiagnosticIssue, ...]:
@@ -106,6 +107,8 @@ class DiagnosticReport:
     @property
     def is_serializable(self) -> bool:
         """True when no error-severity issues were detected under the active policy."""
+        if self._has_errors is not None:
+            return not self._has_errors
         return not any(i.severity == "error" for i in self.issues)
 
     def to_dict(self) -> dict[str, Any]:
@@ -197,6 +200,7 @@ class DiagnosticCollector:
         self.include_values = include_values
         self._buckets: dict[tuple[str, str | None, str], _IssueBucket] = {}
         self.truncated = False
+        self.has_errors = False
         self.dtypes: dict[str, int] = {}
 
         # Transformation / loss counters
@@ -234,6 +238,8 @@ class DiagnosticCollector:
         has_raw_value: bool = False,
         group_key: str | None = None,
     ) -> None:
+        if severity == "error":
+            self.has_errors = True
         agg_scope = (
             group_key
             if group_key is not None
@@ -308,4 +314,5 @@ class DiagnosticCollector:
             transformations=summary,
             dtypes=dict(self.dtypes),
             truncated=self.truncated,
+            _has_errors=self.has_errors,
         )

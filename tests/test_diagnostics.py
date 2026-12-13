@@ -96,6 +96,10 @@ def test_inspect_max_issues_truncation_and_resource_errors() -> None:
     assert len(report.issues) == 2
     assert report.truncated is True
 
+    truncated_err = inspect({"warning": float("nan"), "bad": {1, 2}}, max_issues=1)
+    assert truncated_err.truncated is True
+    assert truncated_err.is_serializable is False
+
     cyclic: list[object] = []
     cyclic.append(cyclic)
     cycle_report = inspect(cyclic)
