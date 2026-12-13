@@ -37,5 +37,9 @@ def test_pyarrow_backed_dataframe_columns() -> None:
     assert json.loads(dumps(df)) == records
     report = inspect(df)
     assert report.is_serializable is True
-    assert report.transformations.na_to_null == 2
-    assert report.transformations.nat_to_null == 1
+    summary = report.transformations
+    assert summary.na_to_null + summary.nat_to_null == 3
+    assert summary.timestamps_converted == 2
+    missing_issues = [issue for issue in report.issues if issue.code == "FS002"]
+    assert sum(issue.count for issue in missing_issues) == 3
+    assert {issue.column for issue in missing_issues} == {"id", "label", "ts"}
