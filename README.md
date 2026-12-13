@@ -133,6 +133,21 @@ if report.is_serializable:
 
 Reports exclude raw data values by default (`include_values=False`) to avoid leaking sensitive payloads into logs.
 
+## Benchmarks
+
+Measured with [benchmarks/benchmark_serialization.py](benchmarks/benchmark_serialization.py) (Python 3.10.0, `numpy 2.2.6`, `pandas 2.3.3`, `orjson 3.13.0`; minimum wall-clock time across 3 runs at 10k/100k and 1 run at 1M):
+
+| Workload | `framesafe.inspect` | `framesafe.serialize` | `framesafe.dumps` | `orjson(serialize)` | `pandas.to_json` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **10k × 4 homogeneous** | 0.31 ms | 3.43 ms | 16.37 ms | 5.22 ms | 4.99 ms |
+| **10k × 5 realistic (NA/NaN/inf/tz)** | 0.70 ms | 9.16 ms | 22.91 ms | 9.33 ms | 29.96 ms |
+| **100k × 4 homogeneous** | 1.19 ms | 55.19 ms | 175.63 ms | 75.82 ms | 50.35 ms |
+| **100k × 5 realistic (NA/NaN/inf/tz)** | 2.33 ms | 114.53 ms | 277.93 ms | 137.39 ms | 366.93 ms |
+| **1M × 4 homogeneous** | 16.57 ms | 632.16 ms | 2,124.00 ms | 797.04 ms | 594.87 ms |
+| **1M × 5 realistic (NA/NaN/inf/tz)** | 30.47 ms | 1,156.85 ms | 2,754.38 ms | 1,490.51 ms | 4,555.60 ms |
+
+*(Compared against FrameSafe v0.2.0 on 100k rows: `serialize` improved from `495.78 ms` → `55.19 ms` homogeneous and `939.63 ms` → `114.53 ms` realistic; `inspect` improved from `471.55 ms` → `1.19 ms` homogeneous and `998.64 ms` → `2.33 ms` realistic.)*
+
 ## Documentation & Examples
 
 - [Installation Guide](docs/installation.md)

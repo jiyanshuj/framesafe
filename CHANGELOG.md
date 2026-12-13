@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Vectorized DataFrame column conversion and diagnostics in `src/framesafe/_vectorized.py` (homogeneous `int`, `float`, `bool`, `datetime64`, `timedelta64`, `string`, `category`, and string `object` columns), achieving 7.7x–9.0x faster `serialize()` and >300x faster `inspect()` at 100k rows compared to v0.2.0 while matching slow-path output and diagnostics identically.
 - `float32_mode` policy option (`"shortest"` default, or `"widen"`) converting `np.float32`/`np.float16` scalars, arrays, and DataFrame/Series columns using shortest round-trip decimal representation, plus Doctor code `FS011` flagging widened `float32`/`float16` values when `float32_mode="widen"`.
 - Built-in support for `UUID`, `Decimal` (`decimal_mode="str"` default or `"float"`), `Enum`, `set`/`frozenset`, `dataclass`, `pathlib.Path`, `bytes`/`bytearray`/`np.bytes_` (`bytes_mode="base64"` default or `"error"`), and Pydantic v2 `BaseModel` (when already imported, no hard dependency).
 - Custom type hook via `SerializationPolicy(type_handlers=...)` and `register_type()` / `unregister_type()` / `clear_registered_types()`, with all handler outputs routed through FrameSafe's safety policies.

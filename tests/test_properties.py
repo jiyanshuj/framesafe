@@ -8,10 +8,12 @@ import math
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from framesafe import (
+    JS_MAX_SAFE_INTEGER,
     FrameSafeError,
     SerializationPolicy,
     dumps,
@@ -19,6 +21,8 @@ from framesafe import (
     serialize,
     serialize_with_report,
 )
+from framesafe.converters import _convert_with_state, _TraversalState
+from framesafe.diagnostics.report import DiagnosticCollector
 
 _SCALAR_VALUES = st.one_of(
     st.none(),
@@ -126,3 +130,146 @@ def test_inspect_and_serialize_engine_never_disagree(
             pass
         else:
             raise AssertionError("inspect() reported error but serialize() succeeded")
+
+
+@st.composite
+def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
+    n_rows = draw(st.integers(min_value=0, max_value=12))
+    ints = draw(
+        st.lists(
+            st.integers(min_value=-(2**60), max_value=2**60),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    nullable_ints = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.integers(min_value=-1000, max_value=JS_MAX_SAFE_INTEGER + 10),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    floats64 = draw(
+        st.lists(
+            st.floats(allow_nan=True, allow_infinity=True, width=64),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    floats32 = draw(
+        st.lists(
+            st.floats(allow_nan=True, allow_infinity=True, width=32),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    bools = draw(st.lists(st.booleans(), min_size=n_rows, max_size=n_rows))
+    nullable_bools = draw(
+        st.lists(
+            st.one_of(st.none(), st.booleans()),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    strs = draw(
+        st.lists(
+            st.one_of(st.none(), st.text(max_size=6)),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    cats = draw(
+        st.lists(
+            st.sampled_from([None, "a", "b", "c"]),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    dts = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.datetimes(
+                    min_value=datetime.datetime(2000, 1, 1),
+                    max_value=datetime.datetime(2050, 1, 1),
+                    timezones=st.just(datetime.timezone.utc),
+                ),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    return pd.DataFrame(
+        {
+            "i64": np.array(ints, dtype=np.int64),
+            "ni": pd.array(nullable_ints, dtype="Int64"),
+            "f64": np.array(floats64, dtype=np.float64),
+            "f32": np.array(floats32, dtype=np.float32),
+            "b": np.array(bools, dtype=bool),
+            "nb": pd.array(nullable_bools, dtype="boolean"),
+            "s": pd.array(strs, dtype="string"),
+            "c": pd.Categorical(cats, categories=["a", "b", "c"]),
+            "dt": pd.to_datetime(dts, utc=True),
+        }
+    )
+
+
+@given(
+    _random_dataframes(),
+    st.sampled_from(["null", "error", "string"]),
+    st.sampled_from(["null", "error"]),
+    st.sampled_from(["iso", "epoch_ms"]),
+    st.sampled_from(["allow", "error", "stringify"]),
+    st.sampled_from(["shortest", "widen"]),
+)
+@settings(max_examples=20, deadline=None)
+def test_vectorized_fast_path_matches_slow_path_on_random_frames(
+    df: pd.DataFrame,
+    inf_mode: str,
+    nan_mode: str,
+    datetime_mode: str,
+    js_safe_integers: str,
+    float32_mode: str,
+) -> None:
+    policy = SerializationPolicy(
+        inf_mode=inf_mode,  # type: ignore[arg-type]
+        nan_mode=nan_mode,  # type: ignore[arg-type]
+        datetime_mode=datetime_mode,  # type: ignore[arg-type]
+        js_safe_integers=js_safe_integers,  # type: ignore[arg-type]
+        float32_mode=float32_mode,  # type: ignore[arg-type]
+    )
+
+    # Compare inspect() (fast vs slow)
+    fast_report = inspect(df, policy=policy)
+    slow_collector = DiagnosticCollector()
+    slow_state = _TraversalState(
+        policy=policy,
+        seen=set(),
+        collector=slow_collector,
+        raise_on_error=False,
+        build_output=False,
+        force_slow_path=True,
+    )
+    _convert_with_state(df, slow_state, "$", 0)
+    slow_report = slow_collector.build_report()
+    assert fast_report == slow_report
+
+    # Compare serialize() (fast vs slow)
+    if fast_report.is_serializable:
+        fast_out = serialize(df, policy=policy)
+        slow_out_state = _TraversalState(
+            policy=policy,
+            seen=set(),
+            collector=None,
+            raise_on_error=True,
+            build_output=True,
+            force_slow_path=True,
+        )
+        slow_out = _convert_with_state(df, slow_out_state, "$", 0)
+        assert fast_out == slow_out
+    else:
+        with pytest.raises(FrameSafeError):
+            serialize(df, policy=policy)

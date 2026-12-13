@@ -18,6 +18,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ._vectorized import (
+    _FALLBACK_TO_SLOW,
+    _unsafe_int_mask,
+    convert_series_vectorized,
+)
 from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy, get_registered_types
 from .diagnostics.report import DiagnosticCollector, Severity
 from .exceptions import (
@@ -50,6 +55,7 @@ class _TraversalState:
     raise_on_error: bool = True
     build_output: bool = True
     object_count: int = 0
+    force_slow_path: bool = False
 
     def tick(self, path: str, count: int = 1) -> None:
         self.object_count += count
@@ -739,7 +745,7 @@ def _convert_ndarray_inner(
     kind = arr.dtype.kind
     if kind in ("i", "u") and policy.js_safe_integers == "allow":
         if state.collector is not None and arr.size > 0:
-            unsafe_mask = (arr > JS_MAX_SAFE_INTEGER) | (arr < -JS_MAX_SAFE_INTEGER)
+            unsafe_mask = _unsafe_int_mask(arr)
             if unsafe_mask.any():
                 n_unsafe = int(np.count_nonzero(unsafe_mask))
                 state.collector.integers_unsafe_for_js += n_unsafe
@@ -769,13 +775,21 @@ def _convert_ndarray_inner(
 
     if (
         kind == "f"
-        and arr.dtype not in (np.float32, np.float16)
         and not _is_extended_precision_dtype(arr.dtype)
         and not np.isnan(arr).any()
         and not np.isinf(arr).any()
     ):
-        state.tick(path, arr.size)
-        return arr.tolist() if state.build_output else None
+        if arr.dtype in (np.float32, np.float16):
+            if policy.float32_mode == "shortest" and arr.ndim == 1:
+                state.tick(path, arr.size)
+                return (
+                    list(map(float, arr.astype(str).tolist()))
+                    if state.build_output
+                    else None
+                )
+        else:
+            state.tick(path, arr.size)
+            return arr.tolist() if state.build_output else None
 
     items = [
         _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
@@ -845,16 +859,37 @@ def _convert_dataframe(
     if row_count == 0:
         return [] if state.build_output else None
 
-    records: list[dict[Any, Any]] | None = (
-        [{} for _ in range(row_count)] if state.build_output else None
+    has_custom_handlers = bool(state.policy.type_handlers or get_registered_types())
+    within_max_objects = (
+        state.policy.max_objects is None
+        or state.object_count + row_count * len(col_keys) <= state.policy.max_objects
     )
+    can_vectorize = (
+        not state.force_slow_path and not has_custom_handlers and within_max_objects
+    )
+
+    col_outputs: list[tuple[Any, list[Any]]] = []
 
     for col_idx, (col_key, col_label) in enumerate(col_keys):
         series = df.iloc[:, col_idx]
         col_dtype = str(series.dtype)
         if state.collector is not None:
             state.collector.record_dtype(col_dtype)
+
+        if can_vectorize:
+            vec_result = convert_series_vectorized(
+                series, state, path, col_key, col_label
+            )
+            if vec_result is not _FALLBACK_TO_SLOW:
+                state.tick(path, row_count)
+                if state.build_output and col_key is not _DIAG_SKIP:
+                    col_outputs.append((col_key, vec_result))
+                continue
+
         col_values = _extract_sequence_values(series)
+        slow_col: list[Any] | None = (
+            [] if (state.build_output and col_key is not _DIAG_SKIP) else None
+        )
         for row_idx, item in enumerate(col_values):
             converted = _convert_with_state(
                 item,
@@ -865,10 +900,18 @@ def _convert_dataframe(
                 row=row_idx,
                 dtype=col_dtype,
             )
-            if records is not None and col_key is not _DIAG_SKIP:
-                records[row_idx][col_key] = converted
+            if slow_col is not None:
+                slow_col.append(converted)
+        if slow_col is not None:
+            col_outputs.append((col_key, slow_col))
 
-    return records
+    if not state.build_output:
+        return None
+    if not col_outputs:
+        return [{} for _ in range(row_count)]
+    out_keys = [k for k, _ in col_outputs]
+    out_cols = [c for _, c in col_outputs]
+    return [dict(zip(out_keys, row)) for row in zip(*out_cols)]  # noqa: B905
 
 
 def _convert_dict(
