@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "framesafe"
-version = "0.3.0"
+version = "0.3.1"
 description = "JSON serialization safety, diagnostics, and FastAPI integration for Pandas DataFrames and NumPy payloads."
 readme = "README.md"
 license = "MIT"
@@ -54,9 +54,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jiyanshujain/framesafe"
-Repository = "https://github.com/jiyanshujain/framesafe"
-Issues = "https://github.com/jiyanshujain/framesafe/issues"
+Homepage = "https://github.com/jiyanshuj/framesafe"
+Repository = "https://github.com/jiyanshuj/framesafe"
+Issues = "https://github.com/jiyanshuj/framesafe/issues"
 
 [project.scripts]
 framesafe = "framesafe.cli:main"

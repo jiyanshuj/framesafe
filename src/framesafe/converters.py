@@ -11,8 +11,8 @@ import math
 import pathlib
 import sys
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -58,6 +58,9 @@ class _TraversalState:
     build_output: bool = True
     object_count: int = 0
     force_slow_path: bool = False
+    global_handlers: Mapping[type[Any], Callable[[Any], Any]] = field(
+        default_factory=get_registered_types
+    )
 
     def tick(self, path: str, count: int = 1) -> None:
         self.object_count += count
@@ -348,26 +351,55 @@ def _record_temporal(
 
 
 def _find_custom_handler(
-    value: Any, policy: SerializationPolicy
+    value: Any,
+    policy: SerializationPolicy,
+    global_handlers: Mapping[type[Any], Callable[[Any], Any]],
 ) -> Callable[[Any], Any] | None:
-    """Look up a policy-local or globally registered handler for ``value``."""
-    val_type = type(value)
+    """Look up a policy-local or snapshot global handler via MRO specificity."""
+    val_mro = type(value).__mro__
     if policy.type_handlers:
-        exact = policy.type_handlers.get(val_type)
-        if exact is not None:
-            return exact
-        for cls, fn in policy.type_handlers.items():
-            if isinstance(value, cls):
-                return fn
-    global_handlers = get_registered_types()
+        for cls in val_mro:
+            handler = policy.type_handlers.get(cls)
+            if handler is not None:
+                return handler
     if global_handlers:
-        exact = global_handlers.get(val_type)
-        if exact is not None:
-            return exact
-        for cls, fn in global_handlers.items():
-            if isinstance(value, cls):
-                return fn
+        for cls in val_mro:
+            handler = global_handlers.get(cls)
+            if handler is not None:
+                return handler
     return None
+
+
+def _record_handler_error(
+    state: _TraversalState,
+    value: Any,
+    exc: Exception,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> None:
+    if state.collector is None:
+        return
+    state.collector.add_issue(
+        code="FS001",
+        severity="error",
+        title="Custom handler failed",
+        message=(
+            f"Converter for '{type(value).__name__}' raised '{type(exc).__name__}'."
+        ),
+        path=path,
+        suggestion=(
+            "Fix the registered type handler or Pydantic serializer before serializing."
+        ),
+        column=column,
+        row=row,
+        dtype=dtype or type(value).__name__,
+        raw_value=value,
+        has_raw_value=True,
+        group_key=column if column is not None else path,
+    )
 
 
 def _record_converted_type(
@@ -442,7 +474,7 @@ def _convert_scalar_with_state(
 
     # Handle Enum before int/str because IntEnum/StrEnum subclass primitives.
     if isinstance(value, enum.Enum):
-        if _find_custom_handler(value, policy) is not None:
+        if _find_custom_handler(value, policy, state.global_handlers) is not None:
             return _UNSUPPORTED
         _record_converted_type(
             state, type(value).__name__, path, column=column, row=row, dtype=dtype
@@ -452,7 +484,7 @@ def _convert_scalar_with_state(
         )
 
     if isinstance(value, (uuid.UUID, pathlib.PurePath)):
-        if _find_custom_handler(value, policy) is not None:
+        if _find_custom_handler(value, policy, state.global_handlers) is not None:
             return _UNSUPPORTED
         type_name = "UUID" if isinstance(value, uuid.UUID) else "Path"
         _record_converted_type(
@@ -461,12 +493,12 @@ def _convert_scalar_with_state(
         return str(value)
 
     if isinstance(value, decimal.Decimal):
-        if _find_custom_handler(value, policy) is not None:
+        if _find_custom_handler(value, policy, state.global_handlers) is not None:
             return _UNSUPPORTED
         return _convert_decimal(value, state, path, column=column, row=row, dtype=dtype)
 
     if isinstance(value, (bytes, bytearray, np.bytes_)):
-        if _find_custom_handler(value, policy) is not None:
+        if _find_custom_handler(value, policy, state.global_handlers) is not None:
             return _UNSUPPORTED
         if policy.bytes_mode == "error":
             return _UNSUPPORTED
@@ -841,7 +873,14 @@ def _convert_series_data(
 
     row_count = len(series)
     if can_vectorize:
-        vec_result = convert_series_vectorized(series, state, path, col_key, col_label)
+        vec_result = convert_series_vectorized(
+            series,
+            state,
+            path,
+            col_key,
+            col_label,
+            col_suffix=cell_path_prefix,
+        )
         if vec_result is not _FALLBACK_TO_SLOW:
             state.tick(path, row_count)
             return vec_result if state.build_output else None
@@ -1067,7 +1106,7 @@ def _convert_dataframe(
         return [] if state.build_output else None
 
     total_cols = len(index_specs) + len(col_specs)
-    has_custom_handlers = bool(state.policy.type_handlers or get_registered_types())
+    has_custom_handlers = bool(state.policy.type_handlers or state.global_handlers)
     within_max_objects = (
         state.policy.max_objects is None
         or state.object_count + row_count * total_cols <= state.policy.max_objects
@@ -1178,7 +1217,7 @@ def _convert_with_state(
 ) -> Any:
     state.tick(path)
 
-    custom_handler = _find_custom_handler(value, state.policy)
+    custom_handler = _find_custom_handler(value, state.policy, state.global_handlers)
     if custom_handler is not None:
         if not _check_depth(depth + 1, state, path):
             return None
@@ -1191,7 +1230,15 @@ def _convert_with_state(
         )
         state.seen.add(obj_id)
         try:
-            converted_custom = custom_handler(value)
+            try:
+                converted_custom = custom_handler(value)
+            except Exception as exc:
+                if state.raise_on_error:
+                    raise
+                _record_handler_error(
+                    state, value, exc, path, column=column, row=row, dtype=dtype
+                )
+                return None
             return _convert_with_state(
                 converted_custom,
                 state,
@@ -1397,13 +1444,61 @@ def _convert_with_state(
         )
         state.seen.add(obj_id)
         try:
-            if state.policy.decimal_mode == "str":
+            decs = getattr(type(value), "__pydantic_decorators__", None)
+            has_custom_ser = bool(
+                decs is not None
+                and (
+                    getattr(decs, "model_serializers", None)
+                    or getattr(decs, "field_serializers", None)
+                    or getattr(decs, "computed_fields", None)
+                )
+            )
+            if has_custom_ser:
                 try:
-                    dumped = value.model_dump(mode="json")
-                except Exception:
-                    dumped = value.model_dump()
-            else:
-                dumped = value.model_dump()
+                    dumped = value.model_dump(mode="python")
+                except Exception as exc:
+                    if state.raise_on_error:
+                        raise
+                    _record_handler_error(
+                        state, value, exc, path, column=column, row=row, dtype=dtype
+                    )
+                    return None
+                if isinstance(dumped, dict):
+                    return _convert_dict(dumped, state, path, depth)
+                return _convert_with_state(
+                    dumped,
+                    state,
+                    path,
+                    depth + 1,
+                    column=column,
+                    row=row,
+                    dtype=dtype,
+                )
+
+            model_fields = getattr(type(value), "model_fields", None)
+            if model_fields is not None:
+                raw_dict: dict[Any, Any] = {
+                    field_name: getattr(value, field_name)
+                    for field_name in model_fields
+                }
+                extra_fields = getattr(value, "model_extra", None)
+                if isinstance(extra_fields, dict):
+                    for k, v in extra_fields.items():
+                        if k not in raw_dict:
+                            raw_dict[k] = v
+                return _convert_dict(raw_dict, state, path, depth)
+
+            try:
+                dumped = value.model_dump(mode="python")
+            except Exception as exc:
+                if state.raise_on_error:
+                    raise
+                _record_handler_error(
+                    state, value, exc, path, column=column, row=row, dtype=dtype
+                )
+                return None
+            if isinstance(dumped, dict):
+                return _convert_dict(dumped, state, path, depth)
             return _convert_with_state(dumped, state, path, depth + 1)
         finally:
             state.seen.remove(obj_id)

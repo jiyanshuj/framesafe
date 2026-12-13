@@ -26,6 +26,7 @@ _DISALLOWED_JSON_KWARGS = frozenset({"cls", "default", "skipkeys", "check_circul
 _ALLOWED_JSON_KWARGS = frozenset(
     {"indent", "sort_keys", "ensure_ascii", "separators", "allow_nan"}
 )
+_RFC8259_WHITESPACE = " \t\r\n"
 
 
 def _resolve_policy(
@@ -101,12 +102,22 @@ def _validate_json_kwargs(json_kwargs: dict[str, Any]) -> dict[str, Any]:
 
     cleaned = dict(json_kwargs)
     if "allow_nan" in cleaned:
-        if cleaned["allow_nan"]:
+        allow_nan = cleaned.pop("allow_nan")
+        if not isinstance(allow_nan, bool):
+            raise ValueError(
+                f"Invalid allow_nan {allow_nan!r}; expected bool (False only)."
+            )
+        if allow_nan:
             raise ValueError(
                 "FrameSafe requires strict JSON serialization; "
                 "allow_nan=True is not permitted."
             )
-        cleaned.pop("allow_nan")
+
+    for bool_key in ("ensure_ascii", "sort_keys"):
+        if bool_key in cleaned and not isinstance(cleaned[bool_key], bool):
+            raise ValueError(
+                f"Invalid {bool_key} {cleaned[bool_key]!r}; expected bool."
+            )
 
     if "separators" in cleaned and cleaned["separators"] is not None:
         seps = cleaned["separators"]
@@ -115,22 +126,27 @@ def _validate_json_kwargs(json_kwargs: dict[str, Any]) -> dict[str, Any]:
             or len(seps) != 2
             or not isinstance(seps[0], str)
             or not isinstance(seps[1], str)
-            or seps[0].strip() != ","
-            or seps[1].strip() != ":"
+            or seps[0].strip(_RFC8259_WHITESPACE) != ","
+            or seps[1].strip(_RFC8259_WHITESPACE) != ":"
         ):
             raise ValueError(
-                "Invalid separators; expected a 2-tuple of strings whose "
-                "non-whitespace characters are ',' and ':'."
+                "Invalid separators; expected a 2-tuple of strings containing "
+                "only ',' and ':' padded with RFC 8259 whitespace (' ', '\\t', "
+                "'\\r', '\\n')."
             )
 
     if "indent" in cleaned and cleaned["indent"] is not None:
         indent = cleaned["indent"]
         if isinstance(indent, bool) or not isinstance(indent, (int, str)):
             raise ValueError(
-                f"Invalid indent {indent!r}; expected None, int, or whitespace str."
+                f"Invalid indent {indent!r}; expected None, int, or RFC 8259 "
+                "whitespace str."
             )
-        if isinstance(indent, str) and indent.strip() != "":
-            raise ValueError("Invalid indent string; only whitespace is permitted.")
+        if isinstance(indent, str) and indent.strip(_RFC8259_WHITESPACE) != "":
+            raise ValueError(
+                "Invalid indent string; only RFC 8259 whitespace (' ', '\\t', "
+                "'\\r', '\\n') is permitted."
+            )
 
     return cleaned
 

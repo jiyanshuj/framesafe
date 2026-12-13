@@ -39,11 +39,20 @@ from ..config import (
     SerializationPolicy,
     get_registered_types,
 )
+from ..exceptions import (
+    FrameSafeError,
+    MaxDepthExceededError,
+    MaxObjectsExceededError,
+    MaxOutputSizeExceededError,
+)
 from ..serializer import dumps, serialize
 
 _RouterTargetT = TypeVar("_RouterTargetT", bound=FastAPI | APIRouter)
 _request_conversion_counter: contextvars.ContextVar[list[int] | None] = (
     contextvars.ContextVar("framesafe_request_conversions", default=None)
+)
+_returned_raw_response: contextvars.ContextVar[list[bool] | None] = (
+    contextvars.ContextVar("framesafe_returned_raw_response", default=None)
 )
 _default_logger = logging.getLogger("framesafe.fastapi")
 
@@ -307,6 +316,76 @@ def _needs_framesafe_conversion(
     return False
 
 
+def _enforce_typed_limits(
+    value: Any,
+    policy: SerializationPolicy,
+) -> None:
+    """Enforce ``max_depth`` and ``max_objects`` for pre-validated typed outputs."""
+    count = 0
+    seen: set[int] = set()
+
+    def _walk(node: Any, depth: int, path: str) -> None:
+        nonlocal count
+        count += 1
+        if policy.max_objects is not None and count > policy.max_objects:
+            raise MaxObjectsExceededError(policy.max_objects, path)
+
+        if node is None or isinstance(node, (bool, int, float, str)):
+            return
+
+        if isinstance(node, (dict, list, tuple, set, frozenset)):
+            if depth + 1 > policy.max_depth:
+                raise MaxDepthExceededError(policy.max_depth, path)
+            obj_id = id(node)
+            if obj_id in seen:
+                raise FrameSafeError(f"Circular reference detected at {path}.")
+            seen.add(obj_id)
+            try:
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        _walk(v, depth + 1, f"{path}[{k!r}]")
+                else:
+                    for idx, item in enumerate(node):
+                        _walk(item, depth + 1, f"{path}[{idx}]")
+            finally:
+                seen.remove(obj_id)
+            return
+
+        if dataclasses.is_dataclass(node) and not isinstance(node, type):
+            if depth + 1 > policy.max_depth:
+                raise MaxDepthExceededError(policy.max_depth, path)
+            obj_id = id(node)
+            if obj_id in seen:
+                raise FrameSafeError(f"Circular reference detected at {path}.")
+            seen.add(obj_id)
+            try:
+                for f in dataclasses.fields(node):
+                    _walk(getattr(node, f.name), depth + 1, f"{path}.{f.name}")
+            finally:
+                seen.remove(obj_id)
+            return
+
+        model_fields = getattr(type(node), "model_fields", None)
+        if model_fields is not None and hasattr(node, "model_dump"):
+            if depth + 1 > policy.max_depth:
+                raise MaxDepthExceededError(policy.max_depth, path)
+            obj_id = id(node)
+            if obj_id in seen:
+                raise FrameSafeError(f"Circular reference detected at {path}.")
+            seen.add(obj_id)
+            try:
+                for field_name in model_fields:
+                    _walk(getattr(node, field_name), depth + 1, f"{path}.{field_name}")
+                extra_fields = getattr(node, "model_extra", None)
+                if isinstance(extra_fields, dict):
+                    for k, v in extra_fields.items():
+                        _walk(v, depth + 1, f"{path}[{k!r}]")
+            finally:
+                seen.remove(obj_id)
+
+    _walk(value, 0, "$")
+
+
 def _convert_endpoint_result(
     result: Any,
     *,
@@ -315,16 +394,49 @@ def _convert_endpoint_result(
 ) -> Any:
     """Convert non-Response endpoint return values according to FrameSafe policy."""
     if isinstance(result, Response):
+        flag = _returned_raw_response.get()
+        if flag is not None:
+            flag[0] = True
         return result
     if has_structured_response_model and not _needs_framesafe_conversion(
         result, policy
     ):
+        _enforce_typed_limits(result, policy)
         return result
     converted = serialize(result, policy=policy)
-    if policy.max_output_bytes is not None:
+    if not has_structured_response_model and policy.max_output_bytes is not None:
         dumps(converted, policy=policy, ensure_ascii=False, separators=(",", ":"))
     _record_request_conversion()
     return converted
+
+
+def _wrap_handler_output_limit(
+    handler: Callable[..., Any],
+    policy: SerializationPolicy,
+) -> Callable[..., Any]:
+    """Enforce ``max_output_bytes`` on post-validation FastAPI response bodies."""
+    if policy.max_output_bytes is None:
+        return handler
+
+    @functools.wraps(handler)
+    async def _bounded_handler(request: Any) -> Any:
+        flag = [False]
+        token = _returned_raw_response.set(flag)
+        try:
+            response = await handler(request)
+        finally:
+            _returned_raw_response.reset(token)
+
+        if not flag[0] and policy.max_output_bytes is not None:
+            body = getattr(response, "body", None)
+            if (
+                isinstance(body, (bytes, bytearray))
+                and len(body) > policy.max_output_bytes
+            ):
+                raise MaxOutputSizeExceededError(len(body), policy.max_output_bytes)
+        return response
+
+    return _bounded_handler
 
 
 def _has_structured_response_model(route: APIRoute) -> bool:
@@ -432,7 +544,7 @@ def _attach_route_handler(route: APIRoute, policy: SerializationPolicy) -> None:
     def _get_route_handler_with_framesafe() -> Callable[..., Any]:
         target = _resolve_effective_route(route)
         _wrap_route_dependant(target, policy)
-        return orig_get_handler()
+        return _wrap_handler_output_limit(orig_get_handler(), policy)
 
     _get_route_handler_with_framesafe.__framesafe_orig_handler__ = orig_get_handler  # type: ignore[attr-defined]
     route.get_route_handler = _get_route_handler_with_framesafe  # type: ignore[method-assign]
@@ -453,7 +565,7 @@ def _make_framesafe_route_class(
         def get_route_handler(self) -> Callable[..., Any]:
             target = _resolve_effective_route(self)
             _wrap_route_dependant(target, policy)
-            return super().get_route_handler()
+            return _wrap_handler_output_limit(super().get_route_handler(), policy)
 
     _FrameSafeAPIRoute.__name__ = base_cls.__name__
     _FrameSafeAPIRoute.__qualname__ = base_cls.__qualname__

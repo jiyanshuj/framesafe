@@ -34,7 +34,7 @@ def _emit_missing_vectorized(
     state: _TraversalState,
     mask: np.ndarray[Any, np.dtype[np.bool_]],
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
     *,
@@ -66,7 +66,7 @@ def _emit_missing_vectorized(
                     else " with nan_mode='error'."
                 )
             ),
-            path=f"{path}[{first_idx}][{col_key!r}]",
+            path=f"{path}[{first_idx}]{key_suffix}",
             suggestion=(
                 "Fill or drop missing values before serialization, "
                 "or keep nan_mode='null'."
@@ -87,7 +87,7 @@ def _emit_missing_vectorized(
                     severity=severity,  # type: ignore[arg-type]
                     title="Missing values",
                     message="",
-                    path=f"{path}[{first_idx}][{col_key!r}]",
+                    path=f"{path}[{first_idx}]{key_suffix}",
                     suggestion="",
                     count=0,
                     column=col_label,
@@ -103,7 +103,7 @@ def _emit_inf_vectorized(
     inf_mask: np.ndarray[Any, np.dtype[np.bool_]],
     np_arr: np.ndarray[Any, Any],
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
 ) -> int:
@@ -126,7 +126,7 @@ def _emit_inf_vectorized(
             severity=severity,  # type: ignore[arg-type]
             title="Non-finite floats",
             message=detail,
-            path=f"{path}[{first_idx}][{col_key!r}]",
+            path=f"{path}[{first_idx}]{key_suffix}",
             suggestion=(
                 "Replace +/-inf values at the source or configure inf_mode='null'."
             ),
@@ -145,7 +145,7 @@ def _emit_inf_vectorized(
                     severity=severity,  # type: ignore[arg-type]
                     title="Non-finite floats",
                     message="",
-                    path=f"{path}[{first_idx}][{col_key!r}]",
+                    path=f"{path}[{first_idx}]{key_suffix}",
                     suggestion="",
                     count=0,
                     column=col_label,
@@ -161,7 +161,7 @@ def _emit_unsafe_int_vectorized(
     unsafe_mask: np.ndarray[Any, np.dtype[np.bool_]],
     np_arr: np.ndarray[Any, Any],
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
 ) -> int:
@@ -193,7 +193,7 @@ def _emit_unsafe_int_vectorized(
             severity=severity,  # type: ignore[arg-type]
             title="Integer precision risk",
             message=msg,
-            path=f"{path}[{first_idx}][{col_key!r}]",
+            path=f"{path}[{first_idx}]{key_suffix}",
             suggestion=(
                 "Cast 64-bit IDs to strings or set "
                 "js_safe_integers='stringify' for browser consumers."
@@ -213,7 +213,7 @@ def _emit_unsafe_int_vectorized(
                     severity=severity,  # type: ignore[arg-type]
                     title="Integer precision risk",
                     message="",
-                    path=f"{path}[{first_idx}][{col_key!r}]",
+                    path=f"{path}[{first_idx}]{key_suffix}",
                     suggestion="",
                     count=0,
                     column=col_label,
@@ -228,7 +228,7 @@ def _emit_temporal_vectorized(
     state: _TraversalState,
     valid_mask: np.ndarray[Any, np.dtype[np.bool_]],
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
     *,
@@ -255,7 +255,7 @@ def _emit_temporal_vectorized(
         severity="info",
         title="Temporal conversion",
         message=msg,
-        path=f"{path}[{first_idx}][{col_key!r}]",
+        path=f"{path}[{first_idx}]{key_suffix}",
         suggestion="Ensure API consumers expect this temporal format.",
         count=count,
         column=col_label,
@@ -270,7 +270,7 @@ def _emit_temporal_vectorized(
                 severity="info",
                 title="Temporal conversion",
                 message="",
-                path=f"{path}[{first_idx}][{col_key!r}]",
+                path=f"{path}[{first_idx}]{key_suffix}",
                 suggestion="",
                 count=0,
                 column=col_label,
@@ -285,7 +285,7 @@ def _emit_fs011_vectorized(
     finite_mask: np.ndarray[Any, np.dtype[np.bool_]],
     np_arr: np.ndarray[Any, Any],
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
 ) -> None:
@@ -302,7 +302,7 @@ def _emit_fs011_vectorized(
         severity="warning",
         title="Narrow float widened",
         message=f"{type_name} values widened to float64 representation.",
-        path=f"{path}[{first_idx}][{col_key!r}]",
+        path=f"{path}[{first_idx}]{key_suffix}",
         suggestion=(
             "Use float32_mode='shortest' (default) to emit shortest "
             "round-trip decimals."
@@ -322,7 +322,7 @@ def _emit_fs011_vectorized(
                 severity="warning",
                 title="Narrow float widened",
                 message="",
-                path=f"{path}[{first_idx}][{col_key!r}]",
+                path=f"{path}[{first_idx}]{key_suffix}",
                 suggestion="",
                 count=0,
                 column=col_label,
@@ -345,7 +345,7 @@ def _convert_float_array(
     na_mask: np.ndarray[Any, np.dtype[np.bool_]] | None,
     state: _TraversalState,
     path: str,
-    col_key: Any,
+    key_suffix: str,
     col_label: str,
     col_dtype: str,
 ) -> list[Any] | None:
@@ -375,7 +375,7 @@ def _convert_float_array(
                     state,
                     na_mask,
                     path,
-                    col_key,
+                    key_suffix,
                     col_label,
                     col_dtype,
                     kind="na",
@@ -391,7 +391,7 @@ def _convert_float_array(
                     state,
                     nan_mask,
                     path,
-                    col_key,
+                    key_suffix,
                     col_label,
                     col_dtype,
                     kind="nan",
@@ -404,7 +404,7 @@ def _convert_float_array(
             (
                 first_inf,
                 lambda: _emit_inf_vectorized(
-                    state, inf_mask, np_arr, path, col_key, col_label, col_dtype
+                    state, inf_mask, np_arr, path, key_suffix, col_label, col_dtype
                 ),
             )
         )
@@ -413,7 +413,7 @@ def _convert_float_array(
             (
                 first_narrow,
                 lambda: _emit_fs011_vectorized(
-                    state, finite_mask, np_arr, path, col_key, col_label, col_dtype
+                    state, finite_mask, np_arr, path, key_suffix, col_label, col_dtype
                 ),
             )
         )
@@ -428,7 +428,7 @@ def _convert_float_array(
                 err_candidates.append(
                     (
                         first_na,
-                        MissingValueError(pd.NA, f"{path}[{first_na}][{col_key!r}]"),
+                        MissingValueError(pd.NA, f"{path}[{first_na}]{key_suffix}"),
                     )
                 )
             if first_nan is not None:
@@ -436,7 +436,7 @@ def _convert_float_array(
                     (
                         first_nan,
                         MissingValueError(
-                            float("nan"), f"{path}[{first_nan}][{col_key!r}]"
+                            float("nan"), f"{path}[{first_nan}]{key_suffix}"
                         ),
                     )
                 )
@@ -445,7 +445,7 @@ def _convert_float_array(
                 (
                     first_inf,
                     NonFiniteValueError(
-                        float(np_arr[first_inf]), f"{path}[{first_inf}][{col_key!r}]"
+                        float(np_arr[first_inf]), f"{path}[{first_inf}]{key_suffix}"
                     ),
                 )
             )
@@ -502,8 +502,11 @@ def convert_series_vectorized(
     path: str,
     col_key: Any,
     col_label: str,
+    *,
+    col_suffix: str | None = None,
 ) -> Any:
     """Vectorize a DataFrame column; return _FALLBACK_TO_SLOW if unsupported."""
+    key_suffix = col_suffix if col_suffix is not None else f"[{col_key!r}]"
     dtype = series.dtype
     col_dtype = str(dtype)
     policy = state.policy
@@ -536,14 +539,14 @@ def convert_series_vectorized(
                 state,
                 mask,
                 path,
-                col_key,
+                key_suffix,
                 col_label,
                 col_dtype,
                 kind="na",
                 raw_sentinel=pd.NA,
             )
             if policy.nan_mode == "error" and state.raise_on_error:
-                raise MissingValueError(pd.NA, f"{path}[{first_na}][{col_key!r}]")
+                raise MissingValueError(pd.NA, f"{path}[{first_na}]{key_suffix}")
             if not state.build_output:
                 return None
             return [
@@ -559,10 +562,10 @@ def convert_series_vectorized(
             unsafe_mask = _unsafe_int_mask(np_arr)
             if unsafe_mask.any():
                 first_idx = _emit_unsafe_int_vectorized(
-                    state, unsafe_mask, np_arr, path, col_key, col_label, col_dtype
+                    state, unsafe_mask, np_arr, path, key_suffix, col_label, col_dtype
                 )
                 if policy.js_safe_integers == "error" and state.raise_on_error:
-                    raise UnsafeIntegerError(f"{path}[{first_idx}][{col_key!r}]")
+                    raise UnsafeIntegerError(f"{path}[{first_idx}]{key_suffix}")
                 if not state.build_output:
                     return None
                 py_vals = np_arr.tolist()
@@ -599,7 +602,7 @@ def convert_series_vectorized(
                         state,
                         mask,
                         path,
-                        col_key,
+                        key_suffix,
                         col_label,
                         col_dtype,
                         kind="na",
@@ -612,7 +615,7 @@ def convert_series_vectorized(
                 (
                     first_unsafe,
                     lambda: _emit_unsafe_int_vectorized(
-                        state, unsafe_mask, data, path, col_key, col_label, col_dtype
+                        state, unsafe_mask, data, path, key_suffix, col_label, col_dtype
                     ),
                 )
             )
@@ -625,14 +628,14 @@ def convert_series_vectorized(
                 err_candidates.append(
                     (
                         first_na,
-                        MissingValueError(pd.NA, f"{path}[{first_na}][{col_key!r}]"),
+                        MissingValueError(pd.NA, f"{path}[{first_na}]{key_suffix}"),
                     )
                 )
             if policy.js_safe_integers == "error" and first_unsafe is not None:
                 err_candidates.append(
                     (
                         first_unsafe,
-                        UnsafeIntegerError(f"{path}[{first_unsafe}][{col_key!r}]"),
+                        UnsafeIntegerError(f"{path}[{first_unsafe}]{key_suffix}"),
                     )
                 )
             if err_candidates:
@@ -672,7 +675,7 @@ def convert_series_vectorized(
             None,
             state,
             path,
-            col_key,
+            key_suffix,
             col_label,
             col_dtype,
         )
@@ -681,7 +684,7 @@ def convert_series_vectorized(
     if isinstance(dtype, (pd.Float32Dtype, pd.Float64Dtype)):
         arr = series.array
         return _convert_float_array(
-            arr._data, arr._mask, state, path, col_key, col_label, col_dtype
+            arr._data, arr._mask, state, path, key_suffix, col_label, col_dtype
         )
 
     # StringDtype (python / standard storage)
@@ -692,14 +695,14 @@ def convert_series_vectorized(
                 state,
                 na_mask,
                 path,
-                col_key,
+                key_suffix,
                 col_label,
                 col_dtype,
                 kind="na",
                 raw_sentinel=pd.NA,
             )
             if policy.nan_mode == "error" and state.raise_on_error:
-                raise MissingValueError(pd.NA, f"{path}[{first_na}][{col_key!r}]")
+                raise MissingValueError(pd.NA, f"{path}[{first_na}]{key_suffix}")
             if not state.build_output:
                 return None
             return [
@@ -719,28 +722,40 @@ def convert_series_vectorized(
 
         if first_valid is not None and (first_nat is None or first_valid < first_nat):
             _emit_temporal_vectorized(
-                state, valid_mask, path, col_key, col_label, col_dtype, kind="timestamp"
+                state,
+                valid_mask,
+                path,
+                key_suffix,
+                col_label,
+                col_dtype,
+                kind="timestamp",
             )
         if first_nat is not None:
             _emit_missing_vectorized(
                 state,
                 nat_mask,
                 path,
-                col_key,
+                key_suffix,
                 col_label,
                 col_dtype,
                 kind="nat",
                 raw_sentinel=pd.NaT,
             )
             if policy.nan_mode == "error" and state.raise_on_error:
-                raise MissingValueError(pd.NaT, f"{path}[{first_nat}][{col_key!r}]")
+                raise MissingValueError(pd.NaT, f"{path}[{first_nat}]{key_suffix}")
         if (
             first_valid is not None
             and first_nat is not None
             and first_nat < first_valid
         ):
             _emit_temporal_vectorized(
-                state, valid_mask, path, col_key, col_label, col_dtype, kind="timestamp"
+                state,
+                valid_mask,
+                path,
+                key_suffix,
+                col_label,
+                col_dtype,
+                kind="timestamp",
             )
         if not state.build_output:
             return None
@@ -790,28 +805,40 @@ def convert_series_vectorized(
 
         if first_valid is not None and (first_nat is None or first_valid < first_nat):
             _emit_temporal_vectorized(
-                state, valid_mask, path, col_key, col_label, col_dtype, kind="timedelta"
+                state,
+                valid_mask,
+                path,
+                key_suffix,
+                col_label,
+                col_dtype,
+                kind="timedelta",
             )
         if first_nat is not None:
             _emit_missing_vectorized(
                 state,
                 nat_mask,
                 path,
-                col_key,
+                key_suffix,
                 col_label,
                 col_dtype,
                 kind="nat",
                 raw_sentinel=pd.NaT,
             )
             if policy.nan_mode == "error" and state.raise_on_error:
-                raise MissingValueError(pd.NaT, f"{path}[{first_nat}][{col_key!r}]")
+                raise MissingValueError(pd.NaT, f"{path}[{first_nat}]{key_suffix}")
         if (
             first_valid is not None
             and first_nat is not None
             and first_nat < first_valid
         ):
             _emit_temporal_vectorized(
-                state, valid_mask, path, col_key, col_label, col_dtype, kind="timedelta"
+                state,
+                valid_mask,
+                path,
+                key_suffix,
+                col_label,
+                col_dtype,
+                kind="timedelta",
             )
         if not state.build_output:
             return None
@@ -838,7 +865,7 @@ def convert_series_vectorized(
                         state,
                         na_mask,
                         path,
-                        col_key,
+                        key_suffix,
                         col_label,
                         col_dtype,
                         kind="nan",
@@ -846,7 +873,7 @@ def convert_series_vectorized(
                     )
                     if policy.nan_mode == "error" and state.raise_on_error:
                         raise MissingValueError(
-                            float("nan"), f"{path}[{first_na}][{col_key!r}]"
+                            float("nan"), f"{path}[{first_na}]{key_suffix}"
                         )
                 if not state.build_output:
                     return None

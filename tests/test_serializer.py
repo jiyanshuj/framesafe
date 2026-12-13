@@ -267,6 +267,8 @@ def test_serialization_policy_configuration_and_validation() -> None:
         SerializationPolicy(max_depth=0)
     with pytest.raises(ValueError, match="Invalid max_depth"):
         SerializationPolicy(max_depth=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid max_depth"):
+        SerializationPolicy(max_depth=None)  # type: ignore[arg-type]
 
 
 def test_max_depth_prevents_recursion_dos() -> None:
@@ -301,14 +303,57 @@ def test_dumps_rejects_allow_nan_true_and_forwards_kwargs() -> None:
         {"default": str},
         {"skipkeys": True},
         {"check_circular": False},
+        {"allow_nan": "no"},
+        {"ensure_ascii": "yes"},
+        {"sort_keys": 1},
         {"separators": ("", "")},
         {"separators": (",", "NaN:")},
+        {"separators": (", ,", ":")},
+        {"separators": (",\u00a0", ":")},
+        {"separators": (",", ":\u2003")},
+        {"separators": (",\u2028", ":")},
+        {"separators": (",", ":\x85")},
         {"indent": "invalid"},
+        {"indent": "\u00a0"},
+        {"indent": "\u2003"},
+        {"indent": "\u3000"},
+        {"indent": "\v"},
+        {"indent": "\f"},
+        {"indent": "\u2028"},
     ],
 )
 def test_dumps_blocks_strict_json_bypasses(bad_kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         dumps({"a": 1, "b": 2}, **bad_kwargs)
+
+
+def test_dumps_accepts_rfc8259_whitespace_and_policy_consistency() -> None:
+    from framesafe import inspect, serialize_with_report
+
+    formatted = dumps({"a": 1, "b": 2}, indent=" \t", separators=(",\n", ": "))
+    assert json.loads(formatted) == {"a": 1, "b": 2}
+
+    policy = SerializationPolicy(
+        inf_mode="string",
+        nan_mode="null",
+        datetime_mode="epoch_ms",
+        js_safe_integers="stringify",
+        float32_mode="shortest",
+        decimal_mode="float",
+        bytes_mode="base64",
+        index="include",
+        multiindex_mode="nest",
+    )
+    df = pd.DataFrame(
+        [[np.float32(0.1), np.inf, 9_007_199_254_740_995]],
+        index=pd.Index([pd.Timestamp("2026-01-01T00:00:00Z")], name="ts"),
+        columns=pd.MultiIndex.from_tuples([("m", "p"), ("m", "inf"), ("m", "id")]),
+    )
+    expected = serialize(df, policy=policy)
+    assert json.loads(dumps(df, policy=policy)) == expected
+    with_report = serialize_with_report(df, policy=policy)
+    assert with_report.data == expected
+    assert with_report.report == inspect(df, policy=policy)
 
 
 def test_dumps_rejects_unknown_kwargs() -> None:
@@ -402,3 +447,63 @@ def test_circular_reference_raises_and_shared_dag_succeeds() -> None:
     cyclic_dict["self"] = cyclic_dict
     with pytest.raises(FrameSafeError, match="Circular reference detected"):
         serialize(cyclic_dict)
+
+
+def test_additional_pandas_and_numpy_dtypes_and_index_combinations() -> None:
+    df = pd.DataFrame(
+        {
+            "i8": np.array([-128, 127], dtype=np.int8),
+            "u8": np.array([0, 255], dtype=np.uint8),
+            "ni8": pd.array([-5, pd.NA], dtype="Int8"),
+            "nu16": pd.array([65535, pd.NA], dtype="UInt16"),
+            "f16": np.array([0.5, np.nan], dtype=np.float16),
+            "nf32": pd.array([0.1, pd.NA], dtype="Float32"),
+            "nf64": pd.array([2.5, np.inf], dtype="Float64"),
+            "per": pd.period_range("2026-01", periods=2, freq="M"),
+            "dt_ms": np.array(["2026-01-01T00:00:00", "NaT"], dtype="datetime64[ms]"),
+            "td_s": np.array([15, "NaT"], dtype="timedelta64[s]"),
+            "sp": pd.arrays.SparseArray([0, 7], fill_value=0),
+        },
+        index=pd.DatetimeIndex(
+            ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"],
+            name="observed_at",
+        ),
+    )
+
+    records_default = serialize(df)
+    assert len(records_default) == 2
+    assert records_default[0] == {
+        "observed_at": "2026-01-01T00:00:00+00:00",
+        "i8": -128,
+        "u8": 0,
+        "ni8": -5,
+        "nu16": 65535,
+        "f16": 0.5,
+        "nf32": 0.1,
+        "nf64": 2.5,
+        "per": "2026-01",
+        "dt_ms": "2026-01-01T00:00:00",
+        "td_s": "P0DT0H0M15S",
+        "sp": 0,
+    }
+    assert records_default[1] == {
+        "observed_at": "2026-01-02T00:00:00+00:00",
+        "i8": 127,
+        "u8": 255,
+        "ni8": None,
+        "nu16": None,
+        "f16": None,
+        "nf32": None,
+        "nf64": None,
+        "per": "2026-02",
+        "dt_ms": None,
+        "td_s": None,
+        "sp": 7,
+    }
+
+    records_epoch = serialize(
+        df, datetime_mode="epoch_ms", inf_mode="string", index="drop"
+    )
+    assert records_epoch[0]["dt_ms"] == 1767225600000
+    assert records_epoch[1]["nf64"] == "Infinity"
+    assert "observed_at" not in records_epoch[0]

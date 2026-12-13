@@ -12,16 +12,22 @@ import fastapi.routing as fastapi_routing
 import numpy as np
 import pandas as pd
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Response
 from fastapi.exceptions import ResponseValidationError
 from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from framesafe import JS_MAX_SAFE_INTEGER, SerializationPolicy
 from framesafe import FrameSafeResponse as LazyFrameSafeResponse
-from framesafe import SerializationPolicy
-from framesafe.exceptions import MaxOutputSizeExceededError, NonFiniteValueError
+from framesafe.exceptions import (
+    MaxDepthExceededError,
+    MaxObjectsExceededError,
+    MaxOutputSizeExceededError,
+    NonFiniteValueError,
+    UnsafeIntegerError,
+)
 from framesafe.integrations.fastapi import (
     FrameSafeMiddleware,
     FrameSafeResponse,
@@ -572,6 +578,131 @@ def test_fastapi_metrics_middleware_counts_logs_and_privacy(
     assert TestClient(direct_app).get("/manual").json() == {"arr": [1, 2]}
     assert len(direct_events) == 1
     assert direct_events[0].route == "/manual"
+
+
+def test_response_model_schema_interaction_with_js_safe_integers() -> None:
+    class _IntFieldModel(BaseModel):
+        tx_id: int
+
+    class _BrowserSafeModel(BaseModel):
+        tx_id: str | int
+
+    class _StrictIntModel(BaseModel):
+        tx_id: StrictInt
+
+    unsafe = JS_MAX_SAFE_INTEGER + 5  # 9007199254740996
+
+    app = FastAPI()
+    install(app, policy=SerializationPolicy(js_safe_integers="stringify"))
+
+    @app.get("/untyped")
+    def untyped() -> Any:
+        return {"tx_id": np.int64(unsafe)}
+
+    @app.get("/lax-int", response_model=_IntFieldModel)
+    def lax_int() -> Any:
+        # Pydantic `int` coerces stringified "9007199254740996" back to int!
+        return {"tx_id": np.int64(unsafe)}
+
+    @app.get("/browser-safe", response_model=_BrowserSafeModel)
+    def browser_safe() -> Any:
+        return {"tx_id": np.int64(unsafe)}
+
+    @app.get("/strict-int", response_model=_StrictIntModel)
+    def strict_int() -> Any:
+        return {"tx_id": np.int64(unsafe)}
+
+    err_app = FastAPI()
+    install(err_app, policy=SerializationPolicy(js_safe_integers="error"))
+
+    @err_app.get("/typed-err", response_model=_IntFieldModel)
+    def typed_err() -> Any:
+        return {"tx_id": np.int64(unsafe)}
+
+    client = TestClient(app)
+    assert client.get("/untyped").json() == {"tx_id": str(unsafe)}
+    assert client.get("/lax-int").json() == {"tx_id": unsafe}
+    assert client.get("/browser-safe").json() == {"tx_id": str(unsafe)}
+    with pytest.raises(ResponseValidationError):
+        client.get("/strict-int")
+
+    with pytest.raises(UnsafeIntegerError):
+        TestClient(err_app).get("/typed-err")
+
+
+def test_typed_and_untyped_resource_limits_and_background_tasks() -> None:
+    class _FilteredModel(BaseModel):
+        id: int
+        note: str | None = None
+        huge_secret: str | None = None
+
+    class _DeepNode(BaseModel):
+        child: _DeepNode | None = None
+
+    bg_events: list[str] = []
+
+    def _record_bg(label: str) -> None:
+        bg_events.append(label)
+
+    app = FastAPI()
+    install(
+        app,
+        policy=SerializationPolicy(
+            max_depth=3,
+            max_objects=8,
+            max_output_bytes=64,
+        ),
+    )
+
+    @app.get(
+        "/typed-filtered-ok",
+        response_model=_FilteredModel,
+        response_model_exclude={"huge_secret"},
+        response_model_exclude_none=True,
+    )
+    def typed_filtered_ok(background_tasks: BackgroundTasks) -> Any:
+        background_tasks.add_task(_record_bg, "installed-bg")
+        return {"id": np.int64(1), "huge_secret": "x" * 200}
+
+    @app.get("/typed-too-big", response_model=_FilteredModel)
+    def typed_too_big() -> Any:
+        return _FilteredModel(id=1, note="x" * 120)
+
+    @app.get("/typed-too-many", response_model=list[int])
+    def typed_too_many() -> Any:
+        return list(range(20))
+
+    @app.get("/typed-too-deep", response_model=_DeepNode)
+    def typed_too_deep() -> Any:
+        return _DeepNode(child=_DeepNode(child=_DeepNode(child=_DeepNode())))
+
+    @app.get("/untyped-too-deep")
+    def untyped_too_deep() -> Any:
+        return [[[[1]]]]
+
+    @app.get("/direct-bg")
+    def direct_bg() -> FrameSafeResponse:
+        bg = BackgroundTasks()
+        bg.add_task(_record_bg, "direct-bg")
+        return FrameSafeResponse({"ok": np.bool_(True)}, background=bg)
+
+    client = TestClient(app)
+
+    ok_resp = client.get("/typed-filtered-ok")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json() == {"id": 1}
+
+    with pytest.raises(MaxOutputSizeExceededError):
+        client.get("/typed-too-big")
+    with pytest.raises(MaxObjectsExceededError):
+        client.get("/typed-too-many")
+    with pytest.raises(MaxDepthExceededError):
+        client.get("/typed-too-deep")
+    with pytest.raises(MaxDepthExceededError):
+        client.get("/untyped-too-deep")
+
+    assert client.get("/direct-bg").json() == {"ok": True}
+    assert bg_events == ["installed-bg", "direct-bg"]
 
 
 def test_lazy_export_and_optional_dependency_import_error(

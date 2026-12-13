@@ -44,6 +44,17 @@ def test_assert_json_safe_passes_and_fails_with_clear_doctor_output() -> None:
             strict_warnings=True,
         )
 
+    # Truncated warnings past max_issues still fail strict_warnings=True.
+    with pytest.raises(AssertionError, match="strict warning"):
+        assert_json_safe(
+            {
+                "ts": pd.Timestamp("2026-01-01T00:00:00Z"),
+                "warn": float("nan"),
+            },
+            strict_warnings=True,
+            max_issues=1,
+        )
+
     with pytest.raises(AssertionError, match="max_output_bytes"):
         assert_json_safe(
             {"text": "x" * 100},
@@ -143,3 +154,34 @@ def test_cli_check_parquet_and_error_cases(
     bad_ext.write_text("hi", encoding="utf-8")
     assert main(["check", str(bad_ext)]) == 2
     assert "Unsupported file extension" in capsys.readouterr().err
+
+
+def test_cli_detects_duplicate_json_keys_and_strict_json_constants(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dup_json = tmp_path / "dup.json"
+    dup_json.write_text(
+        '{"a": 1, "a": 2, "nested": [{"k": 10, "k": 20}]}',
+        encoding="utf-8",
+    )
+    code_dup = main(["check", str(dup_json), "--format", "json"])
+    parsed_dup = json.loads(capsys.readouterr().out)
+    assert code_dup == 1
+    assert parsed_dup["is_serializable"] is False
+    fs004_issues = [i for i in parsed_dup["issues"] if i["code"] == "FS004"]
+    assert len(fs004_issues) == 2
+
+    non_rfc = tmp_path / "non_rfc.json"
+    non_rfc.write_text('{"score": NaN, "inf": Infinity}', encoding="utf-8")
+
+    # Permissive input parsing passes default null-conversion check.
+    assert main(["check", str(non_rfc)]) == 0
+    capsys.readouterr()
+
+    # --strict-json rejects NaN / Infinity tokens during JSON input parsing.
+    code_strict = main(["check", str(non_rfc), "--strict-json", "--format", "json"])
+    parsed_strict = json.loads(capsys.readouterr().out)
+    assert code_strict == 1
+    assert parsed_strict["is_serializable"] is False
+    assert {i["code"] for i in parsed_strict["issues"]} >= {"FS002", "FS005"}
