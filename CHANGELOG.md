@@ -5,6 +5,30 @@ All notable changes to FrameSafe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- **FrameSafe Doctor diagnostics:** `inspect()` and `serialize_with_report()` backed by a shared traversal and policy engine so diagnostics and serialization cannot disagree.
+- Structured `DiagnosticIssue`, `DiagnosticReport`, `TransformationSummary`, and `SerializationResult` types with stable codes (`FS001`–`FS010`), per-column aggregation, actionable suggestions, `max_issues` truncation, and privacy-safe defaults (`include_values=False`).
+- Configurable `SerializationPolicy` controls: `js_safe_integers` (`"allow"`, `"error"`, `"stringify"`), `max_objects` (`1_000_000`), and `max_output_bytes`.
+- New exception classes: `UnsafeIntegerError`, `ExtendedPrecisionFloatError`, `MaxObjectsExceededError`, and `MaxOutputSizeExceededError`.
+- Hypothesis property-based tests, runtime PyArrow CI compatibility tests, minimum-dependency CI job, and [docs/architecture-proposal.md](docs/architecture-proposal.md).
+
+### Changed (Behavioral & Compatibility Notes)
+
+- `dumps()` now validates formatting arguments (`indent`, `sort_keys`, `ensure_ascii`, `separators`, `allow_nan=False`) and rejects `cls`, `default`, `skipkeys`, `check_circular`, `allow_nan=True`, and invalid `separators`/`indent` values with `ValueError` instead of forwarding arbitrary kwargs.
+- `SerializationPolicy` now enforces a default `max_objects=1_000_000` limit (`max_objects=None` restores unbounded object traversal).
+- `datetime_mode="epoch_ms"` now uses consistent integer floor millisecond rounding for Python `datetime.datetime` matching `pd.Timestamp` (previously `datetime` used `round()`).
+
+### Fixed
+
+- Rejected Python-equivalent DataFrame column and dict keys (such as `[1, True]`, `[0, False]`, `[1.0, True]`) in `KeyCollisionError` checks instead of silently overwriting values.
+- Tracked `id()` circular references for `object`-dtype NumPy arrays and fixed 0-D `ndarray` recursion depth accounting (`depth + 1`) to prevent `RecursionError` on self-referencing 0-D arrays.
+- Hardened `dumps()` by blocking `cls`, `default`, `skipkeys`, `check_circular`, `allow_nan=True`, and invalid `separators`/`indent` values that could bypass strict JSON output.
+- Unified `epoch_ms` millisecond floor rounding between Python `datetime.datetime` and `pd.Timestamp`.
+- Added precision-loss and float64-overflow guards for extended-precision NumPy floats (`np.longdouble` with >52 mantissa bits).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

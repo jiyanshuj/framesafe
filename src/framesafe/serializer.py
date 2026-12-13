@@ -1,4 +1,4 @@
-"""Public serialization entrypoints for FrameSafe."""
+"""Public serialization and diagnostic entrypoints for FrameSafe."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from .config import (
     MissingMode,
     SerializationPolicy,
 )
-from .converters import convert_value
+from .converters import convert_value, run_traversal
+from .diagnostics.report import DiagnosticReport, SerializationResult
 from .exceptions import MaxOutputSizeExceededError
 
 _DISALLOWED_JSON_KWARGS = frozenset({"cls", "default", "skipkeys", "check_circular"})
@@ -117,21 +118,7 @@ def serialize(
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
-    """Convert Pandas, NumPy, and nested Python objects into JSON-compatible types.
-
-    Args:
-        data: Input DataFrame, Series, NumPy object, or nested Python container.
-        policy: Optional ``SerializationPolicy`` instance.
-        inf_mode: Override for ``+inf`` / ``-inf`` handling.
-        nan_mode: Override for ``NaN`` / ``NaT`` / ``pd.NA`` handling.
-        datetime_mode: Override for datetime formatting (``"iso"`` or ``"epoch_ms"``).
-        js_safe_integers: Override for integers outside ``[-(2**53-1), 2**53-1]``.
-        max_depth: Override for maximum container nesting depth.
-        max_objects: Override for maximum visited objects/cells.
-
-    Returns:
-        A new structure composed strictly of JSON-compatible Python built-ins.
-    """
+    """Convert Pandas, NumPy, and nested Python objects into JSON-compatible types."""
     resolved = _resolve_policy(
         policy,
         inf_mode,
@@ -167,6 +154,88 @@ def to_json_compatible(
         max_depth=max_depth,
         max_objects=max_objects,
     )
+
+
+def inspect(
+    data: Any,
+    *,
+    policy: SerializationPolicy | None = None,
+    inf_mode: InfinityMode | None = None,
+    nan_mode: MissingMode | None = None,
+    datetime_mode: DatetimeMode | None = None,
+    js_safe_integers: JsIntegerMode | None = None,
+    max_depth: int | None = None,
+    max_objects: int | None = None,
+    max_issues: int = 100,
+    include_values: bool = False,
+) -> DiagnosticReport:
+    """Inspect ``data`` for serialization errors, data loss, and precision risks.
+
+    Uses the same traversal and policy engine as :func:`serialize` without
+    raising on the first error, aggregating repeated issues across columns/arrays
+    and excluding raw values unless ``include_values=True``.
+    """
+    resolved = _resolve_policy(
+        policy,
+        inf_mode,
+        nan_mode,
+        datetime_mode,
+        js_safe_integers,
+        max_depth,
+        max_objects,
+        None,
+    )
+    _, collector = run_traversal(
+        data,
+        resolved,
+        collect_diagnostics=True,
+        raise_on_error=False,
+        build_output=False,
+        max_issues=max_issues,
+        include_values=include_values,
+    )
+    assert collector is not None
+    return collector.build_report()
+
+
+def serialize_with_report(
+    data: Any,
+    *,
+    policy: SerializationPolicy | None = None,
+    inf_mode: InfinityMode | None = None,
+    nan_mode: MissingMode | None = None,
+    datetime_mode: DatetimeMode | None = None,
+    js_safe_integers: JsIntegerMode | None = None,
+    max_depth: int | None = None,
+    max_objects: int | None = None,
+    max_issues: int = 100,
+    include_values: bool = False,
+) -> SerializationResult:
+    """Serialize ``data`` and return converted data plus a :class:`DiagnosticReport`.
+
+    Raises policy-configured errors identically to :func:`serialize`.
+    """
+    resolved = _resolve_policy(
+        policy,
+        inf_mode,
+        nan_mode,
+        datetime_mode,
+        js_safe_integers,
+        max_depth,
+        max_objects,
+        None,
+    )
+    output, collector = run_traversal(
+        data,
+        resolved,
+        collect_diagnostics=True,
+        raise_on_error=True,
+        build_output=True,
+        max_issues=max_issues,
+        include_values=include_values,
+    )
+    assert collector is not None
+    return SerializationResult(data=output, report=collector.build_report())
 
 
 def dumps(

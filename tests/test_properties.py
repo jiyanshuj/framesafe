@@ -11,7 +11,14 @@ import pandas as pd
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from framesafe import dumps, serialize
+from framesafe import (
+    FrameSafeError,
+    SerializationPolicy,
+    dumps,
+    inspect,
+    serialize,
+    serialize_with_report,
+)
 
 _SCALAR_VALUES = st.one_of(
     st.none(),
@@ -78,3 +85,35 @@ def test_numpy_float_array_conversion_has_no_non_finite_values(
         item is None or (isinstance(item, float) and math.isfinite(item))
         for item in result
     )
+
+
+@given(
+    _NESTED_VALUES,
+    st.sampled_from(["null", "error", "string"]),
+    st.sampled_from(["null", "error"]),
+    st.sampled_from(["allow", "error", "stringify"]),
+)
+@settings(max_examples=60, deadline=None)
+def test_inspect_and_serialize_engine_never_disagree(
+    payload: object,
+    inf_mode: str,
+    nan_mode: str,
+    js_safe_integers: str,
+) -> None:
+    policy = SerializationPolicy(
+        inf_mode=inf_mode,  # type: ignore[arg-type]
+        nan_mode=nan_mode,  # type: ignore[arg-type]
+        js_safe_integers=js_safe_integers,  # type: ignore[arg-type]
+    )
+    report = inspect(payload, policy=policy)
+    if report.is_serializable:
+        result = serialize_with_report(payload, policy=policy)
+        assert result.data == serialize(payload, policy=policy)
+        assert result.report == report
+    else:
+        try:
+            serialize(payload, policy=policy)
+        except FrameSafeError:
+            pass
+        else:
+            raise AssertionError("inspect() reported error but serialize() succeeded")

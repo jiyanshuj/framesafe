@@ -1,4 +1,4 @@
-"""Type converters for Pandas, NumPy, datetime, and nested Python values."""
+"""Shared traversal, conversion, and diagnostic engine for FrameSafe."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy
+from .diagnostics.report import DiagnosticCollector, Severity
 from .exceptions import (
     ExtendedPrecisionFloatError,
     FrameSafeError,
@@ -25,79 +26,58 @@ from .exceptions import (
 
 _NAT_TYPE = type(pd.NaT)
 _UNSUPPORTED = object()
+_DIAG_SKIP = object()
 _EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+class _AbortInspection(Exception):
+    """Internal control-flow signal when inspection hits a global resource cap."""
 
 
 @dataclass(slots=True)
 class _TraversalState:
     policy: SerializationPolicy
     seen: set[int]
+    collector: DiagnosticCollector | None = None
+    raise_on_error: bool = True
+    build_output: bool = True
     object_count: int = 0
 
     def tick(self, path: str, count: int = 1) -> None:
         self.object_count += count
+        if self.collector is not None:
+            self.collector.objects_visited = self.object_count
         limit = self.policy.max_objects
         if limit is not None and self.object_count > limit:
-            raise MaxObjectsExceededError(limit, path)
+            if self.collector is not None:
+                self.collector.add_issue(
+                    code="FS009",
+                    severity="error",
+                    title="Object limit exceeded",
+                    message=f"Traversal exceeded max_objects ({limit}).",
+                    path=path,
+                    suggestion=(
+                        "Reduce payload size, stream in batches, or raise "
+                        "SerializationPolicy(max_objects=...)."
+                    ),
+                    group_key="max_objects",
+                )
+            if self.raise_on_error:
+                raise MaxObjectsExceededError(limit, path)
+            raise _AbortInspection()
 
 
-def _check_depth(depth: int, policy: SerializationPolicy, path: str) -> None:
-    if depth > policy.max_depth:
-        raise MaxDepthExceededError(policy.max_depth, path)
-
-
-def _handle_missing(value: object, policy: SerializationPolicy, path: str) -> None:
-    if policy.nan_mode == "error":
-        raise MissingValueError(value, path)
-    return None
-
-
-def _handle_infinity(
-    value: float, policy: SerializationPolicy, path: str
-) -> str | None:
-    if policy.inf_mode == "null":
-        return None
-    if policy.inf_mode == "string":
-        return "-Infinity" if value < 0 else "Infinity"
-    raise NonFiniteValueError(value, path)
+def _is_default_range_index(index: pd.Index) -> bool:
+    return (
+        isinstance(index, pd.RangeIndex)
+        and index.start == 0
+        and index.step == 1
+        and index.name is None
+    )
 
 
 def _is_extended_precision_dtype(dtype: Any) -> bool:
     return int(np.finfo(dtype).nmant) > 52
-
-
-def _convert_float(
-    value: float, policy: SerializationPolicy, path: str
-) -> float | str | None:
-    if math.isnan(value):
-        return _handle_missing(value, policy, path)
-    if math.isinf(value):
-        return _handle_infinity(value, policy, path)
-    return value
-
-
-def _convert_numpy_float(
-    value: np.floating[Any], policy: SerializationPolicy, path: str
-) -> float | str | None:
-    if np.isnan(value):
-        return _handle_missing(value, policy, path)
-    if np.isinf(value):
-        return _handle_infinity(float(value), policy, path)
-    py_float = float(value)
-    if _is_extended_precision_dtype(type(value)) and (
-        not math.isfinite(py_float) or type(value)(py_float) != value
-    ):
-        raise ExtendedPrecisionFloatError(path)
-    return py_float
-
-
-def _convert_int(value: int, policy: SerializationPolicy, path: str) -> int | str:
-    if abs(value) > JS_MAX_SAFE_INTEGER:
-        if policy.js_safe_integers == "error":
-            raise UnsafeIntegerError(path)
-        if policy.js_safe_integers == "stringify":
-            return str(value)
-    return value
 
 
 def _timestamp_to_epoch_ms(ts: pd.Timestamp) -> int:
@@ -152,38 +132,236 @@ def _json_key_repr(key: str | int | float | bool | None) -> str:
     return key
 
 
-def _register_unique_key(
-    converted_key: str | int | float | bool | None,
-    seen_py_keys: set[Any],
-    seen_json_keys: set[str],
+def _record_missing(
+    value: object,
+    state: _TraversalState,
     path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
 ) -> None:
-    json_key = _json_key_repr(converted_key)
-    # Check both Python equality (1 == True == 1.0) and JSON key strings.
-    if converted_key in seen_py_keys or json_key in seen_json_keys:
-        raise KeyCollisionError(json_key, path)
-    seen_py_keys.add(converted_key)
-    seen_json_keys.add(json_key)
+    collector = state.collector
+    if collector is not None:
+        is_nat = value is pd.NaT or isinstance(
+            value, (_NAT_TYPE, np.datetime64, np.timedelta64)
+        )
+        is_pd_na = value is pd.NA
+        severity: Severity = "error" if state.policy.nan_mode == "error" else "warning"
+        if severity == "warning":
+            if is_nat:
+                collector.nat_to_null += 1
+            elif is_pd_na:
+                collector.na_to_null += 1
+            else:
+                collector.nan_to_null += 1
+        collector.add_issue(
+            code="FS002",
+            severity=severity,
+            title="Missing values",
+            message=(
+                "Missing values (NaN/NaT/pd.NA) detected"
+                + (
+                    " and converted to null."
+                    if severity == "warning"
+                    else " with nan_mode='error'."
+                )
+            ),
+            path=path,
+            suggestion=(
+                "Fill or drop missing values before serialization, "
+                "or keep nan_mode='null'."
+            ),
+            column=column,
+            row=row,
+            dtype=dtype,
+            raw_value=value,
+            has_raw_value=True,
+            group_key=column if column is not None else _container_group(path),
+        )
+    if state.policy.nan_mode == "error" and state.raise_on_error:
+        raise MissingValueError(value, path)
 
 
-def convert_scalar(value: Any, policy: SerializationPolicy, path: str) -> Any:
-    """Convert scalar values to JSON-compatible primitives, or return _UNSUPPORTED."""
+def _container_group(path: str) -> str:
+    # Group array element diagnostics under the parent array path.
+    if "[" in path:
+        return path.split("[", 1)[0] or "$"
+    return path
+
+
+def _record_infinity(
+    value: float,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> str | None:
+    collector = state.collector
+    mode = state.policy.inf_mode
+    if collector is not None:
+        severity: Severity = "error" if mode == "error" else "warning"
+        if mode == "null":
+            collector.inf_to_null += 1
+            detail = "Non-finite floats (+/-inf) converted to null."
+        elif mode == "string":
+            collector.inf_to_string += 1
+            detail = "Non-finite floats (+/-inf) converted to string literals."
+        else:
+            detail = "Non-finite floats (+/-inf) rejected by inf_mode='error'."
+        collector.add_issue(
+            code="FS005",
+            severity=severity,
+            title="Non-finite floats",
+            message=detail,
+            path=path,
+            suggestion=(
+                "Replace +/-inf values at the source or configure inf_mode='null'."
+            ),
+            column=column,
+            row=row,
+            dtype=dtype,
+            raw_value=value,
+            has_raw_value=True,
+            group_key=column if column is not None else _container_group(path),
+        )
+    if mode == "null":
+        return None
+    if mode == "string":
+        return "-Infinity" if value < 0 else "Infinity"
+    if state.raise_on_error:
+        raise NonFiniteValueError(value, path)
+    return None
+
+
+def _convert_int_with_state(
+    value: int,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> int | str:
+    if abs(value) > JS_MAX_SAFE_INTEGER:
+        mode = state.policy.js_safe_integers
+        collector = state.collector
+        if collector is not None:
+            if mode == "error":
+                severity: Severity = "error"
+                collector.integers_unsafe_for_js += 1
+                msg = (
+                    "Integer exceeds JavaScript Number.MAX_SAFE_INTEGER "
+                    "with js_safe_integers='error'."
+                )
+            elif mode == "stringify":
+                severity = "info"
+                collector.integers_stringified_for_js += 1
+                msg = "Integer outside JavaScript safe range converted to string."
+            else:
+                severity = "warning"
+                collector.integers_unsafe_for_js += 1
+                msg = (
+                    "Integer exceeds JavaScript safe range [-(2**53-1), 2**53-1] "
+                    "and may lose precision in browser clients."
+                )
+            collector.add_issue(
+                code="FS003",
+                severity=severity,
+                title="Integer precision risk",
+                message=msg,
+                path=path,
+                suggestion=(
+                    "Cast 64-bit IDs to strings or set js_safe_integers='stringify' "
+                    "for browser consumers."
+                ),
+                column=column,
+                row=row,
+                dtype=dtype,
+                raw_value=value,
+                has_raw_value=True,
+                group_key=column if column is not None else _container_group(path),
+            )
+        if mode == "error":
+            if state.raise_on_error:
+                raise UnsafeIntegerError(path)
+            return value
+        if mode == "stringify":
+            return str(value)
+    return value
+
+
+def _record_temporal(
+    kind: str,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> None:
+    collector = state.collector
+    if collector is None:
+        return
+    if kind == "timestamp":
+        collector.timestamps_converted += 1
+        msg = (
+            "Datetime/Timestamp values formatted using "
+            f"datetime_mode={state.policy.datetime_mode!r}."
+        )
+    elif kind == "timedelta":
+        collector.timedeltas_converted += 1
+        msg = "Timedelta values serialized as ISO 8601 duration strings."
+    else:
+        collector.periods_converted += 1
+        msg = "Pandas Period values serialized as strings."
+    collector.add_issue(
+        code="FS006",
+        severity="info",
+        title="Temporal conversion",
+        message=msg,
+        path=path,
+        suggestion="Ensure API consumers expect this temporal format.",
+        column=column,
+        row=row,
+        dtype=dtype,
+        group_key=column if column is not None else _container_group(path),
+    )
+
+
+def _convert_scalar_with_state(
+    value: Any,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> Any:
+    policy = state.policy
     if value is None:
         return None
 
     if value is pd.NA or value is pd.NaT or isinstance(value, _NAT_TYPE):
-        return _handle_missing(value, policy, path)
+        _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+        return None
 
     # Check datetime64/timedelta64 before np.integer
     # (timedelta64 subclasses np.signedinteger).
     if isinstance(value, np.datetime64):
         if np.isnat(value):
-            return _handle_missing(value, policy, path)
+            _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+            return None
+        _record_temporal("timestamp", state, path, column=column, row=row, dtype=dtype)
         return _format_timestamp(pd.Timestamp(value), policy)
 
     if isinstance(value, np.timedelta64):
         if np.isnat(value):
-            return _handle_missing(value, policy, path)
+            _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+            return None
+        _record_temporal("timedelta", state, path, column=column, row=row, dtype=dtype)
         return pd.Timedelta(value).isoformat()
 
     # Check bool before int because bool subclasses int in Python.
@@ -191,13 +369,54 @@ def convert_scalar(value: Any, policy: SerializationPolicy, path: str) -> Any:
         return bool(value)
 
     if isinstance(value, (int, np.integer)):
-        return _convert_int(int(value), policy, path)
+        return _convert_int_with_state(
+            int(value), state, path, column=column, row=row, dtype=dtype
+        )
 
     if isinstance(value, np.floating):
-        return _convert_numpy_float(value, policy, path)
+        if np.isnan(value):
+            _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+            return None
+        if np.isinf(value):
+            return _record_infinity(
+                float(value), state, path, column=column, row=row, dtype=dtype
+            )
+        py_float = float(value)
+        if _is_extended_precision_dtype(type(value)) and (
+            not math.isfinite(py_float) or type(value)(py_float) != value
+        ):
+            if state.collector is not None:
+                state.collector.add_issue(
+                    code="FS010",
+                    severity="error",
+                    title="Extended-precision float loss",
+                    message=(
+                        "Extended-precision NumPy float cannot be represented in "
+                        "float64 without rounding or overflow."
+                    ),
+                    path=path,
+                    suggestion=(
+                        "Cast extended-precision floats to float64 or string "
+                        "explicitly."
+                    ),
+                    column=column,
+                    row=row,
+                    dtype=dtype or type(value).__name__,
+                )
+            if state.raise_on_error:
+                raise ExtendedPrecisionFloatError(path)
+            return None
+        return py_float
 
     if isinstance(value, float):
-        return _convert_float(value, policy, path)
+        if math.isnan(value):
+            _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+            return None
+        if math.isinf(value):
+            return _record_infinity(
+                value, state, path, column=column, row=row, dtype=dtype
+            )
+        return value
 
     if isinstance(value, (str, np.str_)):
         return str(value)
@@ -205,25 +424,149 @@ def convert_scalar(value: Any, policy: SerializationPolicy, path: str) -> Any:
     if isinstance(
         value, (pd.Timestamp, datetime.datetime, datetime.date, datetime.time)
     ):
+        _record_temporal("timestamp", state, path, column=column, row=row, dtype=dtype)
         return _format_datetime_like(value, policy)
 
     if isinstance(value, (pd.Timedelta, datetime.timedelta)):
+        _record_temporal("timedelta", state, path, column=column, row=row, dtype=dtype)
         return pd.Timedelta(value).isoformat()
 
     if isinstance(value, pd.Period):
+        _record_temporal("period", state, path, column=column, row=row, dtype=dtype)
         return str(value)
 
     return _UNSUPPORTED
+
+
+def convert_scalar(value: Any, policy: SerializationPolicy, path: str) -> Any:
+    """Convert scalar values to JSON-compatible primitives, or return _UNSUPPORTED."""
+    state = _TraversalState(policy=policy, seen=set())
+    return _convert_scalar_with_state(value, state, path)
+
+
+def _convert_key_with_state(
+    key: Any,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+) -> Any:
+    converted = _convert_scalar_with_state(key, state, path, column=column)
+    if converted is _UNSUPPORTED:
+        if state.collector is not None:
+            state.collector.add_issue(
+                code="FS001",
+                severity="error",
+                title="Unsupported key type",
+                message=(
+                    f"Unsupported key type '{type(key).__name__}' "
+                    "cannot be used in JSON objects."
+                ),
+                path=path,
+                suggestion=(
+                    "Flatten MultiIndex or convert keys to strings, integers, "
+                    "floats, booleans, or timestamps."
+                ),
+                column=column,
+                dtype=type(key).__name__,
+                raw_value=key,
+                has_raw_value=True,
+            )
+        if state.raise_on_error:
+            raise UnsupportedTypeError(key, path)
+        return _DIAG_SKIP
+    return converted
 
 
 def convert_key(
     key: Any, policy: SerializationPolicy, path: str
 ) -> str | int | float | bool | None:
     """Convert a dictionary key or DataFrame column label to a JSON-safe scalar."""
-    converted = convert_scalar(key, policy, path)
-    if converted is _UNSUPPORTED:
-        raise UnsupportedTypeError(key, path)
-    return converted
+    state = _TraversalState(policy=policy, seen=set())
+    return _convert_key_with_state(key, state, path)
+
+
+def _check_depth(depth: int, state: _TraversalState, path: str) -> bool:
+    if depth > state.policy.max_depth:
+        if state.collector is not None:
+            state.collector.add_issue(
+                code="FS009",
+                severity="error",
+                title="Maximum depth exceeded",
+                message=(
+                    f"Container nesting exceeded max_depth ({state.policy.max_depth})."
+                ),
+                path=path,
+                suggestion=(
+                    "Flatten deeply nested structures or increase "
+                    "SerializationPolicy(max_depth=...)."
+                ),
+                group_key="max_depth",
+            )
+        if state.raise_on_error:
+            raise MaxDepthExceededError(state.policy.max_depth, path)
+        return False
+    return True
+
+
+def _record_key_collision(
+    json_key: str,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+) -> None:
+    if state.collector is not None:
+        state.collector.add_issue(
+            code="FS004",
+            severity="error",
+            title="Key collision / duplicate column",
+            message=(
+                f"Key collision detected for {json_key!r}; "
+                "later values would overwrite earlier data."
+            ),
+            path=path,
+            suggestion=(
+                "Rename duplicate columns or disambiguate colliding dictionary keys."
+            ),
+            column=column,
+            group_key=f"collision:{column or path}:{json_key}",
+        )
+    if state.raise_on_error:
+        raise KeyCollisionError(json_key, path)
+
+
+def _register_unique_key(
+    converted_key: str | int | float | bool | None,
+    seen_py_keys: set[Any],
+    seen_json_keys: set[str],
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+) -> bool:
+    json_key = _json_key_repr(converted_key)
+    # Check both Python equality (1 == True == 1.0) and JSON key strings.
+    if converted_key in seen_py_keys or json_key in seen_json_keys:
+        _record_key_collision(json_key, state, path, column=column)
+        return False
+    seen_py_keys.add(converted_key)
+    seen_json_keys.add(json_key)
+    return True
+
+
+def _record_cycle(state: _TraversalState, path: str) -> None:
+    if state.collector is not None:
+        state.collector.add_issue(
+            code="FS008",
+            severity="error",
+            title="Circular reference",
+            message="Circular container reference detected during traversal.",
+            path=path,
+            suggestion="Break self-referential links before serializing to JSON.",
+        )
+    if state.raise_on_error:
+        raise FrameSafeError(f"Circular reference detected at {path}.")
 
 
 def _convert_ndarray_inner(
@@ -233,21 +576,48 @@ def _convert_ndarray_inner(
     depth: int,
 ) -> Any:
     policy = state.policy
+    if state.collector is not None:
+        state.collector.record_dtype(arr.dtype)
+
     if arr.ndim == 0:
         if arr.dtype.kind in ("M", "m"):
             return _convert_with_state(arr[()], state, path, depth + 1)
         return _convert_with_state(arr.item(), state, path, depth + 1)
 
-    if depth + arr.ndim > policy.max_depth:
-        raise MaxDepthExceededError(policy.max_depth, path)
+    if not _check_depth(depth + arr.ndim, state, path):
+        return None
 
     kind = arr.dtype.kind
     if kind in ("i", "u") and policy.js_safe_integers == "allow":
+        if state.collector is not None and arr.size > 0:
+            unsafe_mask = (arr > JS_MAX_SAFE_INTEGER) | (arr < -JS_MAX_SAFE_INTEGER)
+            if unsafe_mask.any():
+                n_unsafe = int(np.count_nonzero(unsafe_mask))
+                state.collector.integers_unsafe_for_js += n_unsafe
+                state.collector.add_issue(
+                    code="FS003",
+                    severity="warning",
+                    title="Integer precision risk",
+                    message=(
+                        "Integer exceeds JavaScript safe range [-(2**53-1), 2**53-1] "
+                        "and may lose precision in browser clients."
+                    ),
+                    path=path,
+                    suggestion=(
+                        "Cast 64-bit IDs to strings or set "
+                        "js_safe_integers='stringify' for browser consumers."
+                    ),
+                    count=n_unsafe,
+                    dtype=str(arr.dtype),
+                    group_key=path,
+                )
         state.tick(path, arr.size)
-        return arr.tolist()
+        return arr.tolist() if state.build_output else None
+
     if kind in ("b", "U"):
         state.tick(path, arr.size)
-        return arr.tolist()
+        return arr.tolist() if state.build_output else None
+
     if (
         kind == "f"
         and not _is_extended_precision_dtype(arr.dtype)
@@ -255,12 +625,13 @@ def _convert_ndarray_inner(
         and not np.isinf(arr).any()
     ):
         state.tick(path, arr.size)
-        return arr.tolist()
+        return arr.tolist() if state.build_output else None
 
-    return [
+    items = [
         _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
         for idx, item in enumerate(arr)
     ]
+    return items if state.build_output else None
 
 
 def _convert_dataframe(
@@ -268,32 +639,71 @@ def _convert_dataframe(
     state: _TraversalState,
     path: str,
     depth: int,
-) -> list[dict[Any, Any]]:
-    policy = state.policy
-    col_keys: list[str | int | float | bool | None] = []
+) -> list[dict[Any, Any]] | None:
+    if (
+        state.collector is not None
+        and len(df) > 0
+        and not _is_default_range_index(df.index)
+    ):
+        state.collector.dropped_index_labels += len(df.index)
+        state.collector.add_issue(
+            code="FS007",
+            severity="info",
+            title="Dropped index labels",
+            message="Non-default DataFrame index labels are omitted in records output.",
+            path=f"{path}.index",
+            suggestion=(
+                "Call df.reset_index() before serializing if index labels "
+                "should be included."
+            ),
+            count=len(df.index),
+            dtype=str(df.index.dtype),
+        )
+
+    col_keys: list[Any] = []
     seen_py_keys: set[Any] = set()
     seen_json_keys: set[str] = set()
     for col_idx, col in enumerate(df.columns):
         col_path = f"{path}.columns[{col_idx}]"
-        col_key = convert_key(col, policy, col_path)
-        _register_unique_key(col_key, seen_py_keys, seen_json_keys, col_path)
-        col_keys.append(col_key)
+        col_label = str(col)
+        col_key = _convert_key_with_state(col, state, col_path, column=col_label)
+        if col_key is not _DIAG_SKIP:
+            _register_unique_key(
+                col_key,
+                seen_py_keys,
+                seen_json_keys,
+                state,
+                col_path,
+                column=col_label,
+            )
+        col_keys.append((col_key, col_label))
 
     row_count = len(df)
     if row_count == 0:
-        return []
+        return [] if state.build_output else None
 
-    records: list[dict[Any, Any]] = [{} for _ in range(row_count)]
+    records: list[dict[Any, Any]] | None = (
+        [{} for _ in range(row_count)] if state.build_output else None
+    )
 
-    for col_idx, col_key in enumerate(col_keys):
-        col_values = df.iloc[:, col_idx].tolist()
+    for col_idx, (col_key, col_label) in enumerate(col_keys):
+        series = df.iloc[:, col_idx]
+        col_dtype = str(series.dtype)
+        if state.collector is not None:
+            state.collector.record_dtype(col_dtype)
+        col_values = series.tolist()
         for row_idx, item in enumerate(col_values):
-            records[row_idx][col_key] = _convert_with_state(
+            converted = _convert_with_state(
                 item,
                 state,
                 f"{path}[{row_idx}][{col_key!r}]",
                 depth + 1,
+                column=col_label,
+                row=row_idx,
+                dtype=col_dtype,
             )
+            if records is not None and col_key is not _DIAG_SKIP:
+                records[row_idx][col_key] = converted
 
     return records
 
@@ -303,16 +713,19 @@ def _convert_dict(
     state: _TraversalState,
     path: str,
     depth: int,
-) -> dict[Any, Any]:
-    policy = state.policy
-    out: dict[Any, Any] = {}
+) -> dict[Any, Any] | None:
+    out: dict[Any, Any] | None = {} if state.build_output else None
     seen_py_keys: set[Any] = set()
     seen_json_keys: set[str] = set()
     for k, v in mapping.items():
         key_path = f"{path}.<key>"
-        converted_key = convert_key(k, policy, key_path)
-        _register_unique_key(converted_key, seen_py_keys, seen_json_keys, key_path)
-        out[converted_key] = _convert_with_state(v, state, f"{path}[{k!r}]", depth + 1)
+        converted_key = _convert_key_with_state(k, state, key_path)
+        key_ok = converted_key is not _DIAG_SKIP and _register_unique_key(
+            converted_key, seen_py_keys, seen_json_keys, state, key_path
+        )
+        converted_val = _convert_with_state(v, state, f"{path}[{k!r}]", depth + 1)
+        if out is not None and key_ok:
+            out[converted_key] = converted_val
     return out
 
 
@@ -321,21 +734,29 @@ def _convert_with_state(
     state: _TraversalState,
     path: str,
     depth: int,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
 ) -> Any:
-    policy = state.policy
     state.tick(path)
-    scalar = convert_scalar(value, policy, path)
+    scalar = _convert_scalar_with_state(
+        value, state, path, column=column, row=row, dtype=dtype
+    )
     if scalar is not _UNSUPPORTED:
         return scalar
 
     if isinstance(value, np.ndarray):
-        if value.ndim > 0 or value.dtype.kind == "O":
-            _check_depth(depth + 1, policy, path)
+        if (value.ndim > 0 or value.dtype.kind == "O") and not _check_depth(
+            depth + 1, state, path
+        ):
+            return None
 
         if value.dtype.kind == "O":
             obj_id = id(value)
             if obj_id in state.seen:
-                raise FrameSafeError(f"Circular reference detected at {path}.")
+                _record_cycle(state, path)
+                return None
             state.seen.add(obj_id)
             try:
                 return _convert_ndarray_inner(value, state, path, depth)
@@ -344,10 +765,12 @@ def _convert_with_state(
         return _convert_ndarray_inner(value, state, path, depth)
 
     if isinstance(value, pd.DataFrame):
-        _check_depth(depth + 1, policy, path)
+        if not _check_depth(depth + 1, state, path):
+            return None
         obj_id = id(value)
         if obj_id in state.seen:
-            raise FrameSafeError(f"Circular reference detected at {path}.")
+            _record_cycle(state, path)
+            return None
         state.seen.add(obj_id)
         try:
             return _convert_dataframe(value, state, path, depth)
@@ -355,24 +778,52 @@ def _convert_with_state(
             state.seen.remove(obj_id)
 
     if isinstance(value, (pd.Series, pd.Index, pd.Categorical)):
-        _check_depth(depth + 1, policy, path)
+        if not _check_depth(depth + 1, state, path):
+            return None
         obj_id = id(value)
         if obj_id in state.seen:
-            raise FrameSafeError(f"Circular reference detected at {path}.")
+            _record_cycle(state, path)
+            return None
+        if state.collector is not None:
+            state.collector.record_dtype(value.dtype)
+            if (
+                isinstance(value, pd.Series)
+                and len(value) > 0
+                and not _is_default_range_index(value.index)
+            ):
+                state.collector.dropped_index_labels += len(value.index)
+                state.collector.add_issue(
+                    code="FS007",
+                    severity="info",
+                    title="Dropped index labels",
+                    message=(
+                        "Non-default Series index labels are omitted in list output."
+                    ),
+                    path=f"{path}.index",
+                    suggestion=(
+                        "Convert the Series with .to_dict() or .reset_index() "
+                        "if labels are needed."
+                    ),
+                    count=len(value.index),
+                    dtype=str(value.index.dtype),
+                )
         state.seen.add(obj_id)
         try:
-            return [
+            items = [
                 _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
                 for idx, item in enumerate(value.tolist())
             ]
+            return items if state.build_output else None
         finally:
             state.seen.remove(obj_id)
 
     if isinstance(value, dict):
-        _check_depth(depth + 1, policy, path)
+        if not _check_depth(depth + 1, state, path):
+            return None
         obj_id = id(value)
         if obj_id in state.seen:
-            raise FrameSafeError(f"Circular reference detected at {path}.")
+            _record_cycle(state, path)
+            return None
         state.seen.add(obj_id)
         try:
             return _convert_dict(value, state, path, depth)
@@ -380,20 +831,46 @@ def _convert_with_state(
             state.seen.remove(obj_id)
 
     if isinstance(value, (list, tuple)):
-        _check_depth(depth + 1, policy, path)
+        if not _check_depth(depth + 1, state, path):
+            return None
         obj_id = id(value)
         if obj_id in state.seen:
-            raise FrameSafeError(f"Circular reference detected at {path}.")
+            _record_cycle(state, path)
+            return None
         state.seen.add(obj_id)
         try:
-            return [
+            items = [
                 _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
                 for idx, item in enumerate(value)
             ]
+            return items if state.build_output else None
         finally:
             state.seen.remove(obj_id)
 
-    raise UnsupportedTypeError(value, path)
+    if state.collector is not None:
+        state.collector.add_issue(
+            code="FS001",
+            severity="error",
+            title="Unsupported type",
+            message=(
+                f"Unsupported type '{type(value).__name__}' "
+                "cannot be serialized to JSON."
+            ),
+            path=path,
+            suggestion=(
+                "Convert the unsupported object to a standard Python, "
+                "NumPy, or Pandas type."
+            ),
+            column=column,
+            row=row,
+            dtype=dtype or type(value).__name__,
+            raw_value=value,
+            has_raw_value=True,
+            group_key=column if column is not None else path,
+        )
+    if state.raise_on_error:
+        raise UnsupportedTypeError(value, path)
+    return None
 
 
 def convert_value(
@@ -406,3 +883,33 @@ def convert_value(
     """Recursively convert Python, Pandas, and NumPy values into JSON-safe types."""
     state = _TraversalState(policy=policy, seen=seen if seen is not None else set())
     return _convert_with_state(value, state, path, depth)
+
+
+def run_traversal(
+    value: Any,
+    policy: SerializationPolicy,
+    *,
+    collect_diagnostics: bool,
+    raise_on_error: bool,
+    build_output: bool,
+    max_issues: int = 100,
+    include_values: bool = False,
+) -> tuple[Any, DiagnosticCollector | None]:
+    """Execute the shared conversion and diagnostic traversal."""
+    collector = (
+        DiagnosticCollector(max_issues=max_issues, include_values=include_values)
+        if collect_diagnostics
+        else None
+    )
+    state = _TraversalState(
+        policy=policy,
+        seen=set(),
+        collector=collector,
+        raise_on_error=raise_on_error,
+        build_output=build_output,
+    )
+    try:
+        output = _convert_with_state(value, state, "$", 0)
+    except _AbortInspection:
+        output = None
+    return output, collector

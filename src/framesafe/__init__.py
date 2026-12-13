@@ -13,6 +13,13 @@ from .config import (
     MissingMode,
     SerializationPolicy,
 )
+from .diagnostics import (
+    DiagnosticIssue,
+    DiagnosticReport,
+    SerializationResult,
+    Severity,
+    TransformationSummary,
+)
 from .exceptions import (
     ExtendedPrecisionFloatError,
     FrameSafeError,
@@ -25,14 +32,22 @@ from .exceptions import (
     UnsafeIntegerError,
     UnsupportedTypeError,
 )
-from .serializer import dumps, serialize, to_json_compatible
+from .serializer import (
+    dumps,
+    inspect,
+    serialize,
+    serialize_with_report,
+    to_json_compatible,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DEFAULT_POLICY",
     "JS_MAX_SAFE_INTEGER",
     "DatetimeMode",
+    "DiagnosticIssue",
+    "DiagnosticReport",
     "ExtendedPrecisionFloatError",
     "FrameSafeError",
     "FrameSafeResponse",
@@ -46,11 +61,16 @@ __all__ = [
     "MissingValueError",
     "NonFiniteValueError",
     "SerializationPolicy",
+    "SerializationResult",
+    "Severity",
+    "TransformationSummary",
     "UnsafeIntegerError",
     "UnsupportedTypeError",
     "__version__",
     "dumps",
+    "inspect",
     "serialize",
+    "serialize_with_report",
     "to_json_compatible",
 ]
 

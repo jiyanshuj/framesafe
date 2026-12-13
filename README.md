@@ -11,7 +11,9 @@ FrameSafe converts Pandas DataFrames, Series, NumPy scalars/arrays, timestamps, 
 - **Missing-value handling:** Converts `NaN`, `NaT`, and `pd.NA` to `None` (`null` in JSON), or raises `MissingValueError` when `nan_mode="error"`.
 - **Infinity handling:** Configurable `+inf` / `-inf` policies via `inf_mode="null"` (default), `"error"`, or `"string"`.
 - **Datetime serialization:** Serializes `datetime`, `date`, `time`, `pd.Timestamp`, and `np.datetime64` as ISO 8601 strings (or integer Unix milliseconds with `datetime_mode="epoch_ms"`), and `timedelta` / `pd.Timedelta` / `np.timedelta64` as ISO 8601 durations.
-- **Configurable policies & nested support:** Share `SerializationPolicy` instances across `serialize()`, `dumps()`, and `FrameSafeResponse`, enforce a configurable `max_depth` (default `128`) against deeply nested DoS payloads, reject colliding keys/duplicate columns with `KeyCollisionError`, and handle nested `dict`, `list`, and `tuple` payloads without mutating original inputs.
+- **FrameSafe Doctor diagnostics:** Inspect payloads with `inspect()` to surface multiple serialization errors, aggregated missing-value reports, JavaScript unsafe integer risks, dropped index labels, and resolution suggestions without failing on the first error (`include_values=False` by default for privacy).
+- **Loss & transformation reports:** Use `serialize_with_report()` to obtain converted JSON-safe data alongside exact counts of `NaN`/`NaT`/`pd.NA`/`inf` conversions, timestamps, dropped indices, and unsafe JS integers.
+- **Configurable policies & nested support:** Share `SerializationPolicy` instances across `serialize()`, `dumps()`, `inspect()`, `serialize_with_report()`, and `FrameSafeResponse`; enforce `max_depth`, `max_objects`, `max_output_bytes`, and `js_safe_integers`; reject Python/JSON key collisions (`1` vs `True`, `1` vs `"1"`, duplicate columns) with `KeyCollisionError`; and handle nested `dict`, `list`, and `tuple` payloads without mutating original inputs.
 - **Optional FastAPI integration:** Provides `FrameSafeResponse` when installed with `framesafe[fastapi]`.
 
 > **JavaScript Interoperability Note:** FrameSafe preserves full 64-bit integer precision in RFC 8259 JSON (including integers outside $\pm(2^{53} - 1)$). However, standard JavaScript `JSON.parse()` decodes all JSON numbers into IEEE-754 float64 values and silently rounds integers beyond `Number.MAX_SAFE_INTEGER` (`9007199254740991`). If your API consumers are browser clients handling 64-bit IDs, cast those columns to strings before serializing.
@@ -113,10 +115,30 @@ def predictions() -> FrameSafeResponse:
 
 **When to use `DataFrame.to_json()`:** Exporting a standalone DataFrame with Pandas-specific orientations (`split`, `table`, `index`, `columns`) directly to disk or a string.
 
+## FrameSafe Doctor & Loss Reports
+
+Use `inspect()` to diagnose multiple serialization issues in a single pass, or `serialize_with_report()` to capture conversion counts alongside serialized output:
+
+```python
+from framesafe import inspect, serialize_with_report
+
+report = inspect(payload)
+report.print()
+
+if report.is_serializable:
+    result = serialize_with_report(payload)
+    print(result.data)
+    print(result.report.transformations.to_dict())
+```
+
+Reports exclude raw data values by default (`include_values=False`) to avoid leaking sensitive payloads into logs.
+
 ## Documentation & Examples
 
 - [Installation Guide](docs/installation.md)
 - [API Reference](docs/api-reference.md)
+- [Future Architecture Proposal](docs/architecture-proposal.md)
+- [Benchmarks](benchmarks/benchmark_serialization.py)
 - [Usage Examples](examples/)
 - [Contributing](CONTRIBUTING.md)
 - [Security Policy](SECURITY.md)
