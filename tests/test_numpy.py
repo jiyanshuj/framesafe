@@ -6,7 +6,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from framesafe import NonFiniteValueError, UnsupportedTypeError, serialize
+import framesafe.converters as converters
+from framesafe import (
+    ExtendedPrecisionFloatError,
+    FrameSafeError,
+    MaxDepthExceededError,
+    NonFiniteValueError,
+    UnsupportedTypeError,
+    serialize,
+)
 
 
 def test_numpy_integers_preserve_precision() -> None:
@@ -81,3 +89,47 @@ def test_unsupported_numpy_complex_array_raises() -> None:
     arr = np.array([1 + 2j], dtype=np.complex128)
     with pytest.raises(UnsupportedTypeError, match=r"\$\[0\]"):
         serialize(arr)
+
+
+def test_circular_references_in_0d_and_nd_numpy_object_arrays() -> None:
+    arr0 = np.empty((), dtype=object)
+    arr0[()] = arr0
+    with pytest.raises(FrameSafeError, match="Circular reference detected"):
+        serialize(arr0)
+
+    arr1 = np.empty(1, dtype=object)
+    arr1[0] = arr1
+    with pytest.raises(FrameSafeError, match="Circular reference detected"):
+        serialize(arr1)
+
+    nested_0d = np.empty((), dtype=object)
+    nested_0d[()] = {"inner": [1, 2]}
+    with pytest.raises(MaxDepthExceededError):
+        serialize(nested_0d, max_depth=2)
+
+
+def test_extended_precision_float_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate an >52-bit mantissa platform (e.g., Linux 80-bit longdouble)
+    monkeypatch.setattr(converters, "_is_extended_precision_dtype", lambda _dt: True)
+
+    class _ImpreciseLongDouble(np.float64):
+        def __new__(cls, val: float) -> _ImpreciseLongDouble:
+            return super().__new__(cls, val)
+
+        def __ne__(self, other: object) -> bool:
+            return True
+
+    # Test precision-loss path when type(value)(float(value)) != value
+    with pytest.raises(ExtendedPrecisionFloatError, match=r"\$\['x'\]"):
+        serialize({"x": _ImpreciseLongDouble(1.0)})
+
+    # Overflow to inf when converted to Python float64
+    class _OverflowLongDouble(np.float64):
+        def __new__(cls, val: float) -> _OverflowLongDouble:
+            return super().__new__(cls, val)
+
+        def __float__(self) -> float:
+            return float("inf")
+
+    with pytest.raises(ExtendedPrecisionFloatError, match=r"\$\['y'\]"):
+        serialize({"y": _OverflowLongDouble(1.0)})
