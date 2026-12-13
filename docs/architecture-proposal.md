@@ -1,14 +1,13 @@
-# Future Architecture Proposal
+# Architecture & Roadmap Proposal
 
-This document outlines the proposed architecture for FrameSafe's next evolution without changing current backward-compatible public APIs (`serialize()`, `dumps()`, `inspect()`, `serialize_with_report()`, `SerializationPolicy`, `FrameSafeResponse`).
+This document tracks FrameSafe's architectural evolution while preserving backward-compatible public APIs (`serialize()`, `dumps()`, `inspect()`, `serialize_with_report()`, `SerializationPolicy`, and `framesafe.integrations.fastapi`).
 
 ## 1. Core Traversal Engine & Adapter Registry
 
-- Extract a `Serializer` / `AdapterRegistry` layer under `framesafe.core` that maps Python/scientific types to deterministic conversion and inspection hooks.
-- Built-in adapters (`pandas`, `numpy`, `builtin`) remain always available with zero extra dependencies.
-- Optional adapters (`framesafe[polars]`, `framesafe[arrow]`, `framesafe[torch]`) register lazily only when imported, never forcing heavy runtime imports for ordinary dictionaries or DataFrames.
+- **Implemented in `v0.3.x`:** Shared traversal and diagnostic engine across Pandas/NumPy/built-in extended types (`UUID`, `Decimal`, `Enum`, `set`/`frozenset`, `dataclass`, `Path`, `bytes`/`bytearray`, loaded Pydantic `BaseModel`), thread-safe global type registry (`register_type()` / `unregister_type()`) with per-traversal immutable snapshots, and vectorized DataFrame column fast paths in `src/framesafe/_vectorized.py`.
+- **Planned future adapters:** Optional framework packages (`framesafe[polars]`, `framesafe[arrow]`, `framesafe[torch]`) loaded lazily only when imported, never forcing heavy runtime imports for ordinary dictionaries or DataFrames.
 - **Safety guardrails for ML/distributed adapters:**
-  - PyTorch/TensorFlow tensor adapters must require explicit CPU conversion or opt-in flag rather than triggering silent GPU-to-CPU synchronization inside an API request thread.
+  - PyTorch/TensorFlow tensor adapters must require explicit CPU conversion or an opt-in flag rather than triggering silent GPU-to-CPU synchronization inside an API request thread.
   - Distributed DataFrames (e.g., PySpark) must require an explicit bounded row cap (`max_rows` / `take(n)`) rather than calling unbounded `.collect()`.
 
 ## 2. Consumer-Aware Output Profiles & Field-Level Policies
@@ -19,10 +18,9 @@ This document outlines the proposed architecture for FrameSafe's next evolution 
   - `profile="strict"`: `inf_mode="error"`, `nan_mode="error"`, `js_safe_integers="error"`.
 - Support per-field / per-column overrides (e.g., `field_policies={"transaction_id": FieldPolicy(stringify_int=True)}`) inside the shared engine so `inspect()`, `serialize_with_report()`, and `dumps()` stay 100% consistent.
 
-## 3. High-Performance Vectorized Path & Optional `orjson` Backend
+## 3. Optional `orjson` Backend *(Proposed)*
 
-- Add dtype-specialized batch conversion for homogeneous DataFrame columns (`int64`, `float64` finite check via `np.isfinite`, `bool`, `datetime64`) to reduce Python per-cell overhead while keeping exact policy parity (only taking fast paths when no `FS002`/`FS003`/`FS005` policy rules would trigger, or counting vectorized).
-- Add an optional `framesafe[orjson]` encoding backend (`orjson.OPT_NON_STR_KEYS` avoided unless keys are checked, and `orjson`'s silent `NaN`/`Inf -> null` behavior bypassed unless `inf_mode="null"` and `nan_mode="null"` are active).
+- Build on top of the existing dtype-vectorized DataFrame column paths (`src/framesafe/_vectorized.py`) with an optional `framesafe[orjson]` encoding backend when all policy checks pass (avoiding `orjson.OPT_NON_STR_KEYS` unless keys pass FrameSafe collision checks, and bypassing `orjson`'s silent `NaN`/`Inf -> null` behavior whenever `inf_mode="error"` or `nan_mode="error"` is active).
 
 ## 4. Bounded-Memory JSONL Streaming
 

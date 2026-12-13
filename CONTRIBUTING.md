@@ -6,7 +6,7 @@ Thank you for considering contributing to FrameSafe!
 
 1. Fork and clone the repository:
    ```bash
-   git clone https://github.com/jiyanshujain/framesafe.git
+   git clone https://github.com/jiyanshuj/framesafe.git
    cd framesafe
    ```
 2. Create a virtual environment and install dev dependencies:

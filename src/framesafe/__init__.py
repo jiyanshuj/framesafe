@@ -49,7 +49,7 @@ from .serializer import (
     to_json_compatible,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "DEFAULT_POLICY",

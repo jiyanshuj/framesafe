@@ -1,33 +1,48 @@
 # FrameSafe
 
-Standard `json.dumps()`, FastAPI's `jsonable_encoder`, and `pandas.DataFrame.to_json()` crash on Pandas/NumPy payloads or silently corrupt `float32` decimals, `NaN`/`Infinity`, 64-bit integers, and custom DataFrame indexes.
+Standard `json.dumps()` and FastAPI reject NumPy/DataFrame payloads without custom encoders, while `pandas.DataFrame.to_json()` and `orjson` silently map `NaN`/`Infinity` to `null` and omit multi-error diagnostics, `float32` shortest-decimal preservation, or strict policy checks across nested objects.
 
 ```python
-import json, numpy as np, pandas as pd
-from framesafe import dumps, inspect
+import json
 
-df = pd.DataFrame({
-    "tx_id": [1, 9_007_199_254_740_996],
-    "score": pd.Series([0.1, np.nan], dtype="float32"),
-    "ratio": [0.5, np.inf],
-})
+import numpy as np
+import pandas as pd
+
+from framesafe import dumps
+
+df = pd.DataFrame(
+    {
+        "tx_id": [1, 9_007_199_254_740_996],
+        "score": pd.Series([0.1, np.nan], dtype="float32"),
+        "ratio": [0.5, np.inf],
+    }
+)
 payload = {"rows": df, "weights": np.array([0.1, 0.2], dtype=np.float32)}
 
-# Before: TypeError: Object of type DataFrame is not JSON serializable
-json.dumps(payload, allow_nan=False)
+try:
+    json.dumps(payload, allow_nan=False)
+except TypeError as exc:
+    print("Standard JSON failed:", exc)
 
-# After: '{"rows": [{"tx_id": 1, "score": 0.1, "ratio": 0.5}, {"tx_id": 9007199254740996, "score": null, "ratio": null}], "weights": [0.1, 0.2]}'
-dumps(payload)
+# Strict RFC 8259 JSON with float32 shortest decimals and missing/inf -> null:
+print(dumps(payload))
 ```
 
 Diagnose issues and silent data loss upfront with FrameSafe Doctor:
 
 ```python
-df = pd.DataFrame({
-    "tx_id": [1, 9_007_199_254_740_996],
-    "score": pd.Series([0.1, np.nan], dtype="float32"),
-    "meta": ["ok", 1 + 2j],
-})
+import numpy as np
+import pandas as pd
+
+from framesafe import inspect
+
+df = pd.DataFrame(
+    {
+        "tx_id": [1, 9_007_199_254_740_996],
+        "score": pd.Series([0.1, np.nan], dtype="float32"),
+        "meta": ["ok", 1 + 2j],
+    }
+)
 inspect(df).print()
 ```
 
@@ -58,7 +73,29 @@ Summary: 1 errors, 2 warnings, 0 info | serializable=False
 - **FrameSafe Doctor & production tooling:** `inspect()`, `serialize_with_report()`, `report.to_json()`, `report.to_markdown()`, CLI `framesafe check payload.json|.csv|.parquet`, and pytest `framesafe.testing.assert_json_safe()` with privacy-safe defaults (`include_values=False`).
 - **Zero-friction FastAPI integration:** `install(app)` preserves `response_model` validation and filtering; optional `FrameSafeMiddleware` counts and logs route conversions without raw payload values.
 
-> **JavaScript Interoperability Note:** FrameSafe preserves full 64-bit integer precision in RFC 8259 JSON (including integers outside $\pm(2^{53} - 1)$). However, standard JavaScript `JSON.parse()` decodes all JSON numbers into IEEE-754 float64 values and silently rounds integers beyond `Number.MAX_SAFE_INTEGER` (`9007199254740991`). If your API consumers are browser clients handling 64-bit IDs, cast those columns to strings before serializing.
+## Strict JSON vs. Lossless Serialization
+
+FrameSafe guarantees **strict RFC 8259 JSON** (`allow_nan=False`), which is **not** a lossless binary/Python archival format:
+
+- `NaN`, `NaT`, `pd.NA`, and non-finite floats map to `null` by default (`nan_mode="null"`, `inf_mode="null"`; set `"error"` or `inf_mode="string"` when precision/validation demands rejection).
+- Timestamps, datetimes, timedeltas, and Periods convert to ISO 8601 strings (`datetime_mode="iso"`) or Unix milliseconds (`"epoch_ms"`).
+- `float32`/`float16` default to shortest round-trip decimal (`float32_mode="shortest"`), `Decimal` defaults to `"str"`, `bytes`/`bytearray` default to Base64 strings, `set`/`frozenset` become JSON arrays, and meaningful row indexes are injected into row dicts (`index="include"`).
+- Use `inspect()` or `serialize_with_report()` to see every transformation and potential loss upfront.
+
+### Browser-Safe Integers
+
+FrameSafe preserves full 64-bit integers (`int64` / `uint64`) in strict JSON by default (`js_safe_integers="allow"`). Standard JavaScript `JSON.parse()` decodes all JSON numbers into IEEE-754 `float64` values and silently rounds integers beyond `±(2**53 - 1)` (`9007199254740991`). For browser consumers, set:
+
+- `SerializationPolicy(js_safe_integers="stringify")` to convert unsafe integers to strings, or
+- `SerializationPolicy(js_safe_integers="error")` to reject them explicitly (`UnsafeIntegerError`).
+
+*(When combining `js_safe_integers="stringify"` with FastAPI `response_model`, type 64-bit ID fields as `str | int` or `str`; a lax `int` schema field will coerce stringified IDs back into JSON numbers during response validation.)*
+
+### Resource Limits & In-Memory Processing
+
+- **`max_depth=128`:** Required positive integer (`>= 1`) capping nested container recursion (`MaxDepthExceededError`).
+- **`max_objects=None` & `max_output_bytes=None`:** Unbounded by default for trusted workloads; set both (for example `max_objects=1_000_000`, `max_output_bytes=10_000_000`) when handling untrusted payloads or bounding API responses.
+- **In-memory materialization:** FrameSafe builds converted Python structures and JSON strings in memory and does not yet provide chunked JSONL streaming for multi-gigabyte tables.
 
 ## Installation
 
@@ -70,6 +107,12 @@ With optional FastAPI support:
 
 ```bash
 pip install "framesafe[fastapi]"
+```
+
+Optional Parquet & Arrow support (for `framesafe check *.parquet` and PyArrow-backed Pandas dtypes):
+
+```bash
+pip install pyarrow  # or fastparquet
 ```
 
 See [docs/installation.md](docs/installation.md) for development setup and Python version support.
@@ -157,22 +200,22 @@ def manual_predictions() -> FrameSafeResponse:
 
 ## Why Not `orjson` / `pandas.to_json()` / `Pydantic`?
 
-FrameSafe complements these tools rather than replacing them:
+FrameSafe complements these libraries rather than replacing them:
 
 | Concern | `orjson` | `pandas.DataFrame.to_json()` | `Pydantic v2` | **FrameSafe** |
 | --- | --- | --- | --- | --- |
-| **Nested `dict` + `DataFrame` + `ndarray`** | No (`DataFrame` fails) | Single `DataFrame`/`Series` only | Requires custom validators | Yes (native, unmutated) |
-| **`float32` shortest decimal (`0.1`)** | Yes | Truncates (`double_precision=10` default) | Widens unless custom | Yes (`float32_mode="shortest"`) |
-| **Strict `inf_mode="error"` & `nan_mode="error"`** | No (maps `inf`/`NaN` to `null`) | Always `null` | Custom validator needed | Built-in policy + Doctor |
-| **Multi-error Doctor & loss counts** | No (raises on first error) | No | Validation errors only | `inspect()` + `serialize_with_report()` |
-| **Index & `MultiIndex` safety** | N/A | Drops index silently | N/A | `include` / `drop` / `error` + `join`/`nest` |
-| **100k × 4 homo / 100k × 5 realistic** | `75.82 ms` / `137.39 ms` *(over `serialize`)* | `50.35 ms` / `366.93 ms` | Validation-bound | `serialize`: `55.19 ms` / `114.53 ms`<br>`dumps`: `175.63 ms` / `277.93 ms` |
+| **Nested `dict` + `DataFrame` + `ndarray`** | `ndarray` (`OPT_SERIALIZE_NUMPY`) & `UUID`/`dataclass`; no `DataFrame` | Single `DataFrame` / `Series` only | Requires custom validators/adapters | Yes (native, unmutated) |
+| **`float32` shortest decimal (`0.1`)** | Yes (`OPT_SERIALIZE_NUMPY`) | Truncates (`double_precision=10` default) | Python `float` widens unless custom serializer | Yes (`float32_mode="shortest"`) |
+| **Strict `inf_mode="error"` & `nan_mode="error"`** | No (maps `NaN`/`Inf` to `null`) | No (maps `NaN`/`Inf` to `null`) | Configurable via `allow_inf_nan=False` / validator | Built-in policy + Doctor |
+| **Multi-error Doctor & loss counts** | No (raises on first error) | No | Model validation errors only | `inspect()` + `serialize_with_report()` |
+| **Index & `MultiIndex` safety** | N/A | Default `orient="records"` drops index | N/A | `include` (default) / `drop` / `error` + `join`/`nest` |
+| **100k × 4 homo / 100k × 5 realistic** | `75.82 ms` / `137.39 ms` *(over `serialize`)* | `50.35 ms` / `366.93 ms` | Model-validation-bound | `serialize`: `55.19 ms` / `114.53 ms`<br>`dumps`: `175.63 ms` / `277.93 ms` |
 
 **When to use FrameSafe:** FastAPI / ML / analytics endpoints combining metadata dicts with DataFrames and NumPy arrays, pipelines enforcing browser/strict JSON policies, and CI checks validating payload safety with `inspect()` or `assert_json_safe()`.
 
 **When NOT to use FrameSafe:**
-- **Pure disk/batch table exports with Pandas orientations (`split`, `table`, `columns`):** `DataFrame.to_json()` writes specialized table schemas directly to strings or files cleanly.
-- **Pure Rust-speed JSON encoding of already-clean Python/NumPy dicts:** Calling `orjson.dumps()` directly (or `orjson.dumps(framesafe.serialize(payload))`) is faster than `json.dumps` when you do not need FrameSafe's strict policy enforcement.
+- **Pure table exports with Pandas orientations (`split`, `table`, `columns`, `records` with `date_format="iso"`):** `DataFrame.to_json()` writes directly in C without Python dict materialization when you do not need FrameSafe's policies or Doctor reports.
+- **Ultra-fast Rust JSON encoding of already-clean dicts/arrays:** Calling `orjson.dumps()` directly (or `orjson.dumps(framesafe.serialize(payload))`) is faster than `json.dumps` when strict `inf_mode="error"` / `nan_mode="error"` enforcement inside the JSON encoder is not needed.
 - **Out-of-core multi-gigabyte tables:** FrameSafe materializes converted Python objects and JSON strings in memory rather than streaming JSONL chunks yet.
 
 ## FrameSafe Doctor & Loss Reports
@@ -180,7 +223,17 @@ FrameSafe complements these tools rather than replacing them:
 Use `inspect()` to diagnose multiple serialization issues in a single pass, `serialize_with_report()` to capture conversion counts alongside serialized output, or export reports directly for CI logs and PR comments:
 
 ```python
+import numpy as np
+import pandas as pd
+
 from framesafe import inspect, serialize_with_report
+
+payload = {
+    "predictions": pd.DataFrame(
+        {"id": [1, 2], "score": [0.95, float("nan")]}
+    ),
+    "weights": np.array([0.2, 0.8], dtype=np.float32),
+}
 
 report = inspect(payload)
 report.print()
@@ -195,20 +248,30 @@ if report.is_serializable:
 
 ### CLI Check (`framesafe check`)
 
-Validate `.json`, `.csv`, or `.parquet` payloads from a terminal or CI step (exits with code `1` when errors are found):
+Validate `.json`, `.csv`, or `.parquet` payloads from a terminal or CI step (exits with code `1` when errors are found). `.parquet` inspection uses optional `pyarrow` or `fastparquet`. By default `.json` parsing detects duplicate object keys (`FS004`) and accepts non-standard `NaN`/`Infinity` constants so Doctor can report them; pass `--strict-json` to reject them at parse time:
 
 ```bash
 framesafe check payload.json
+framesafe check payload.json --strict-json
 framesafe check predictions.csv --format json --policy "inf_mode=error,js_safe_integers=error"
 ```
 
 ### Pytest Helper (`assert_json_safe`)
 
 ```python
+import pandas as pd
+import pytest
+
 from framesafe import SerializationPolicy
 from framesafe.testing import assert_json_safe
 
-def test_api_payload_is_strictly_json_safe(sample_df):
+
+@pytest.fixture
+def sample_df() -> pd.DataFrame:
+    return pd.DataFrame({"id": [1, 2], "score": [0.95, 0.88]})
+
+
+def test_api_payload_is_strictly_json_safe(sample_df: pd.DataFrame) -> None:
     assert_json_safe(sample_df, policy=SerializationPolicy(inf_mode="error"))
 ```
 
@@ -217,8 +280,11 @@ def test_api_payload_is_strictly_json_safe(sample_df):
 Count and log conversions per route without logging raw payload values:
 
 ```python
-from framesafe.integrations.fastapi import FrameSafeMiddleware, install
+from fastapi import FastAPI
 
+from framesafe.integrations.fastapi import install
+
+app = FastAPI()
 install(
     app,
     enable_metrics=True,
@@ -227,7 +293,7 @@ install(
 # Or add FrameSafeMiddleware manually with app.add_middleware(FrameSafeMiddleware, callback=...)
 ```
 
-Reports and middleware metrics exclude raw data values by default (`include_values=False`) to avoid leaking sensitive payloads into logs.
+Reports exclude raw cell/element values by default (`include_values=False`, though structural dict keys and column names appear in paths; `include_values=True` adds truncated `repr()` previews that are not redacted). Middleware metrics only record route path, status code, conversion counts, and latency.
 
 ## Benchmarks
 

@@ -5,6 +5,25 @@ All notable changes to FrameSafe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-13
+
+### Fixed
+
+- Restricted `dumps()` `indent` and `separators` whitespace to RFC 8259 ASCII whitespace (`" \t\r\n"`), rejecting Unicode whitespace (such as `\u00a0` or `\u2003`), control characters (`\v`, `\f`), and non-`bool` encoder flags (`allow_nan`, `ensure_ascii`, `sort_keys`).
+- Rejected `SerializationPolicy(max_depth=None)` cleanly with `ValueError`.
+- Routed Pydantic v2 `BaseModel` serialization through Python field inspection / `model_dump(mode="python")` rather than `model_dump(mode="json")`, ensuring `nan_mode`, `inf_mode`, `decimal_mode`, `bytes_mode`, `datetime_mode`, `js_safe_integers`, and custom `type_handlers` cannot be silently bypassed by nested models or Pydantic serializers.
+- Made global custom type registration (`register_type()`, `unregister_type()`, `clear_registered_types()`) thread-safe with `threading.RLock` and isolated per-traversal via immutable handler snapshots; preserved cycle/depth checks and error handling across custom handlers.
+- Enforced `max_depth` and `max_objects` before `response_model` validation on typed FastAPI routes registered via `framesafe.integrations.fastapi.install()`, and enforced `max_output_bytes` on serialized JSON responses after validation and filtering.
+- Fixed `framesafe.testing.assert_json_safe(strict_warnings=True)` when warning buckets are truncated beyond `max_issues`, and distinguished retained vs. total detected issue counts on `DiagnosticReport` (`has_warnings`, `retained_issue_count`, `total_error_count`, `total_warning_count`, `total_info_count`, `total_detected_issues`, `total_affected_count`).
+- Detected duplicate JSON object keys at parse time in `framesafe check` (`FS004`, exit code `1`), added `--strict-json` to reject `NaN`/`Infinity`/`-Infinity` constants when strict parsing is desired, and rejected invalid `--max-issues < 1` inputs cleanly.
+- Fixed vectorized `MultiIndex` column nesting paths (`multiindex_mode="nest"`) in `src/framesafe/_vectorized.py` so vectorized diagnostic paths match reference traversal identically.
+
+### Documentation & CI
+
+- Updated repository URLs across metadata and docs to `https://github.com/jiyanshuj/framesafe`, fixed FastAPI import paths in `docs/installation.md`, updated `SECURITY.md` supported versions (`0.3.x`), and updated `docs/api-reference.md` and `docs/architecture-proposal.md`.
+- Made all `README.md` code examples runnable, refined comparison claims for `orjson` / `pandas.to_json()` / `Pydantic v2`, and documented strict JSON vs. lossless serialization, browser-safe integer options (`js_safe_integers`), `response_model` schema trade-offs, resource limits (`max_depth`, `max_objects`, `max_output_bytes`), in-memory processing limits, non-redacted truncated `repr()` previews (`include_values=True`), and optional Parquet/PyArrow dependencies.
+- Expanded Hypothesis and dtype/index regression coverage, tested `.parquet` CLI checks under PyArrow, and added `cross-platform-smoke` (`windows-latest`, `macos-latest`) in `.github/workflows/ci.yml`.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added

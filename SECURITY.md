@@ -6,7 +6,9 @@ Security updates are provided for the latest minor release of the `0.x` series.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes |
+| `0.3.x` | Yes |
+| `0.2.x` | No |
+| `0.1.x` | No |
 
 ## Reporting a Vulnerability
 
