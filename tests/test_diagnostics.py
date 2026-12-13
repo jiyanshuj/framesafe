@@ -48,11 +48,14 @@ def test_inspect_aggregates_multiple_issues_without_raising() -> None:
         index=[f"row-{i}" for i in range(15)],
     )
 
-    report = inspect(df)
+    report = inspect(df, index="drop")
     codes = {issue.code for issue in report.issues}
     assert {"FS001", "FS002", "FS003", "FS004", "FS005", "FS006", "FS007"} <= codes
     assert not report.is_serializable
     assert len(report.errors) >= 2  # FS001 + FS004
+
+    dropped_issue = next(i for i in report.issues if i.code == "FS007")
+    assert dropped_issue.severity == "warning"
 
     missing_issue = next(i for i in report.issues if i.code == "FS002")
     assert missing_issue.column == "confidence"
@@ -91,12 +94,12 @@ def test_inspect_privacy_opt_in_include_values() -> None:
 
 
 def test_inspect_max_issues_truncation_and_resource_errors() -> None:
-    payload = {"a": {1, 2}, "b": b"bytes", "c": 1 + 2j, "d": float("nan")}
+    payload = {"a": object(), "b": lambda: 1, "c": 1 + 2j, "d": float("nan")}
     report = inspect(payload, max_issues=2)
     assert len(report.issues) == 2
     assert report.truncated is True
 
-    truncated_err = inspect({"warning": float("nan"), "bad": {1, 2}}, max_issues=1)
+    truncated_err = inspect({"warning": float("nan"), "bad": 1 + 2j}, max_issues=1)
     assert truncated_err.truncated is True
     assert truncated_err.is_serializable is False
 
@@ -139,17 +142,34 @@ def test_serialize_with_report_matches_serialize_and_inspect() -> None:
     assert result.data == serialize(df)
     assert result.report == inspected
     assert result.report.is_serializable is True
-    assert result.report.transformations.na_to_null == 1
-    assert result.report.transformations.nan_to_null == 1
-    assert result.report.transformations.nat_to_null == 2
-    assert result.report.transformations.inf_to_null == 1
-    assert result.report.transformations.timestamps_converted == 2
-    assert result.report.transformations.timedeltas_converted == 2
-    assert result.report.transformations.integers_unsafe_for_js == 1
-    assert result.report.transformations.dropped_index_labels == 3
+    assert result.data[0]["row_id"] == "r1"
+    assert result.report.transformations.dropped_index_labels == 0
+
+    dropped_res = serialize_with_report(df, index="drop")
+    assert dropped_res.report == inspect(df, index="drop")
+    assert dropped_res.report.is_serializable is True
+    assert dropped_res.report.transformations.na_to_null == 1
+    assert dropped_res.report.transformations.nan_to_null == 1
+    assert dropped_res.report.transformations.nat_to_null == 2
+    assert dropped_res.report.transformations.inf_to_null == 1
+    assert dropped_res.report.transformations.timestamps_converted == 2
+    assert dropped_res.report.transformations.timedeltas_converted == 2
+    assert dropped_res.report.transformations.integers_unsafe_for_js == 1
+    assert dropped_res.report.transformations.dropped_index_labels == 3
+    fs007_warn = next(i for i in dropped_res.report.issues if i.code == "FS007")
+    assert fs007_warn.severity == "warning"
+
+    err_report = inspect(df, index="error")
+    assert err_report.is_serializable is False
+    fs007_err = next(i for i in err_report.issues if i.code == "FS007")
+    assert fs007_err.severity == "error"
+
+    series_report = inspect(pd.Series([1, 2], index=["a", "b"]))
+    series_fs007 = next(i for i in series_report.issues if i.code == "FS007")
+    assert series_fs007.severity == "warning"
 
     with pytest.raises(UnsupportedTypeError):
-        serialize_with_report({"bad": {1, 2}})
+        serialize_with_report({"bad": 1 + 2j})
 
 
 def test_inspect_numpy_ndarray_unsafe_js_int_and_policy_parity() -> None:
@@ -168,3 +188,46 @@ def test_inspect_numpy_ndarray_unsafe_js_int_and_policy_parity() -> None:
     assert res.data == {"arr": [1, str(JS_MAX_SAFE_INTEGER + 1)], "x": "Infinity"}
     assert res.report.transformations.integers_stringified_for_js == 1
     assert res.report.transformations.inf_to_string == 1
+
+
+def test_inspect_flags_float32_widening_with_fs011() -> None:
+    df = pd.DataFrame({"p": pd.Series([0.1, 0.2], dtype="float32")})
+    short_report = inspect(df)
+    assert not any(i.code == "FS011" for i in short_report.issues)
+
+    widen_report = inspect(df, float32_mode="widen")
+    fs011 = [i for i in widen_report.issues if i.code == "FS011"]
+    assert len(fs011) == 1
+    assert fs011[0].severity == "warning"
+    assert fs011[0].column == "p"
+    assert fs011[0].count == 2
+
+
+def test_report_to_json_and_to_markdown() -> None:
+    df = pd.DataFrame(
+        {
+            "score": [0.95, np.nan],
+            "tx_id": [1, JS_MAX_SAFE_INTEGER + 1],
+            "bad|col": [1, 1 + 2j],
+        }
+    )
+    report = inspect(df)
+
+    json_str = report.to_json()
+    parsed = json.loads(json_str)
+    assert parsed["is_serializable"] is False
+    assert parsed["error_count"] >= 1
+    assert parsed["transformations"]["nan_to_null"] == 1
+    assert any(issue["code"] == "FS001" for issue in parsed["issues"])
+
+    md = report.to_markdown()
+    assert "# FrameSafe Doctor Report" in md
+    assert "**Status:** Not serializable" in md
+    assert "| Code | Severity | Location | Affected | Details | Suggestion |" in md
+    assert "`FS001`" in md
+    assert "bad\\|col" in md
+    assert "`nan_to_null`: 1" in md
+
+    clean_report = inspect({"ok": [1, 2, 3]})
+    assert "**Status:** Serializable" in clean_report.to_markdown()
+    assert "No issues detected." in clean_report.to_markdown()

@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import datetime
+import decimal
+import enum
 import math
+import pathlib
+import sys
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy
+from ._vectorized import (
+    _FALLBACK_TO_SLOW,
+    _unsafe_int_mask,
+    convert_series_vectorized,
+)
+from .config import JS_MAX_SAFE_INTEGER, SerializationPolicy, get_registered_types
 from .diagnostics.report import DiagnosticCollector, Severity
 from .exceptions import (
     ExtendedPrecisionFloatError,
@@ -19,6 +32,7 @@ from .exceptions import (
     MaxDepthExceededError,
     MaxObjectsExceededError,
     MissingValueError,
+    NonDefaultIndexError,
     NonFiniteValueError,
     UnsafeIntegerError,
     UnsupportedTypeError,
@@ -27,6 +41,7 @@ from .exceptions import (
 _NAT_TYPE = type(pd.NaT)
 _UNSUPPORTED = object()
 _DIAG_SKIP = object()
+_TRIE_LEAF = object()
 _EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 
 
@@ -42,6 +57,7 @@ class _TraversalState:
     raise_on_error: bool = True
     build_output: bool = True
     object_count: int = 0
+    force_slow_path: bool = False
 
     def tick(self, path: str, count: int = 1) -> None:
         self.object_count += count
@@ -331,6 +347,86 @@ def _record_temporal(
     )
 
 
+def _find_custom_handler(
+    value: Any, policy: SerializationPolicy
+) -> Callable[[Any], Any] | None:
+    """Look up a policy-local or globally registered handler for ``value``."""
+    val_type = type(value)
+    if policy.type_handlers:
+        exact = policy.type_handlers.get(val_type)
+        if exact is not None:
+            return exact
+        for cls, fn in policy.type_handlers.items():
+            if isinstance(value, cls):
+                return fn
+    global_handlers = get_registered_types()
+    if global_handlers:
+        exact = global_handlers.get(val_type)
+        if exact is not None:
+            return exact
+        for cls, fn in global_handlers.items():
+            if isinstance(value, cls):
+                return fn
+    return None
+
+
+def _record_converted_type(
+    state: _TraversalState,
+    type_name: str,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+    emit_issue: bool = True,
+) -> None:
+    collector = state.collector
+    if collector is None:
+        return
+    collector.record_converted_type(type_name)
+    if emit_issue:
+        collector.add_issue(
+            code="FS012",
+            severity="info",
+            title="Converted extended type",
+            message=f"Converted '{type_name}' to JSON-compatible output.",
+            path=path,
+            suggestion="Verify API consumers expect this converted representation.",
+            column=column,
+            row=row,
+            dtype=dtype or type_name,
+            group_key=f"converted:{column or _container_group(path)}:{type_name}",
+        )
+
+
+def _convert_decimal(
+    value: decimal.Decimal,
+    state: _TraversalState,
+    path: str,
+    *,
+    column: str | None = None,
+    row: int | None = None,
+    dtype: str | None = None,
+) -> str | float | None:
+    if value.is_nan():
+        _record_missing(value, state, path, column=column, row=row, dtype=dtype)
+        return None
+    if value.is_infinite():
+        inf_val = float("-inf") if value.is_signed() else float("inf")
+        return _record_infinity(
+            inf_val, state, path, column=column, row=row, dtype=dtype
+        )
+    _record_converted_type(state, "Decimal", path, column=column, row=row, dtype=dtype)
+    if state.policy.decimal_mode == "float":
+        py_float = float(value)
+        if math.isinf(py_float):
+            return _record_infinity(
+                py_float, state, path, column=column, row=row, dtype=dtype
+            )
+        return py_float
+    return str(value)
+
+
 def _convert_scalar_with_state(
     value: Any,
     state: _TraversalState,
@@ -343,6 +439,41 @@ def _convert_scalar_with_state(
     policy = state.policy
     if value is None:
         return None
+
+    # Handle Enum before int/str because IntEnum/StrEnum subclass primitives.
+    if isinstance(value, enum.Enum):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return _convert_scalar_with_state(
+            value.value, state, path, column=column, row=row, dtype=dtype
+        )
+
+    if isinstance(value, (uuid.UUID, pathlib.PurePath)):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        type_name = "UUID" if isinstance(value, uuid.UUID) else "Path"
+        _record_converted_type(
+            state, type_name, path, column=column, row=row, dtype=dtype
+        )
+        return str(value)
+
+    if isinstance(value, decimal.Decimal):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        return _convert_decimal(value, state, path, column=column, row=row, dtype=dtype)
+
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        if _find_custom_handler(value, policy) is not None:
+            return _UNSUPPORTED
+        if policy.bytes_mode == "error":
+            return _UNSUPPORTED
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return base64.b64encode(bytes(value)).decode("ascii")
 
     if value is pd.NA or value is pd.NaT or isinstance(value, _NAT_TYPE):
         _record_missing(value, state, path, column=column, row=row, dtype=dtype)
@@ -381,6 +512,32 @@ def _convert_scalar_with_state(
             return _record_infinity(
                 float(value), state, path, column=column, row=row, dtype=dtype
             )
+        if isinstance(value, (np.float32, np.float16)):
+            if policy.float32_mode == "shortest":
+                return float(str(value))
+            if state.collector is not None:
+                state.collector.add_issue(
+                    code="FS011",
+                    severity="warning",
+                    title="Narrow float widened",
+                    message=(
+                        f"{type(value).__name__} values widened to float64 "
+                        "representation."
+                    ),
+                    path=path,
+                    suggestion=(
+                        "Use float32_mode='shortest' (default) to emit shortest "
+                        "round-trip decimals."
+                    ),
+                    column=column,
+                    row=row,
+                    dtype=dtype or type(value).__name__,
+                    raw_value=value,
+                    has_raw_value=True,
+                    group_key=column if column is not None else _container_group(path),
+                )
+            return float(value)
+
         py_float = float(value)
         if _is_extended_precision_dtype(type(value)) and (
             not math.isfinite(py_float) or type(value)(py_float) != value
@@ -590,7 +747,7 @@ def _convert_ndarray_inner(
     kind = arr.dtype.kind
     if kind in ("i", "u") and policy.js_safe_integers == "allow":
         if state.collector is not None and arr.size > 0:
-            unsafe_mask = (arr > JS_MAX_SAFE_INTEGER) | (arr < -JS_MAX_SAFE_INTEGER)
+            unsafe_mask = _unsafe_int_mask(arr)
             if unsafe_mask.any():
                 n_unsafe = int(np.count_nonzero(unsafe_mask))
                 state.collector.integers_unsafe_for_js += n_unsafe
@@ -624,8 +781,17 @@ def _convert_ndarray_inner(
         and not np.isnan(arr).any()
         and not np.isinf(arr).any()
     ):
-        state.tick(path, arr.size)
-        return arr.tolist() if state.build_output else None
+        if arr.dtype in (np.float32, np.float16):
+            if policy.float32_mode == "shortest" and arr.ndim == 1:
+                state.tick(path, arr.size)
+                return (
+                    list(map(float, arr.astype(str).tolist()))
+                    if state.build_output
+                    else None
+                )
+        else:
+            state.tick(path, arr.size)
+            return arr.tolist() if state.build_output else None
 
     items = [
         _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
@@ -634,78 +800,349 @@ def _convert_ndarray_inner(
     return items if state.build_output else None
 
 
+def _extract_sequence_values(obj: pd.Series | pd.Index | pd.Categorical) -> Any:
+    """Return iterable values preserving np.float32/np.float16 precision."""
+    if isinstance(obj, (pd.Series, pd.Index)):
+        if obj.dtype in (np.float32, np.float16):
+            return obj.to_numpy()
+        if isinstance(obj.dtype, pd.Float32Dtype):
+            return [
+                pd.NA if m else v
+                for v, m in zip(obj.array._data, obj.array._mask, strict=True)
+            ]
+    return obj.tolist()
+
+
+def _format_multiindex_part(part: Any) -> str:
+    if part == "":
+        return ""
+    if part is None:
+        return "null"
+    if isinstance(part, bool):
+        return "true" if part else "false"
+    return str(part)
+
+
+def _convert_series_data(
+    series: pd.Series,
+    state: _TraversalState,
+    path: str,
+    depth: int,
+    *,
+    col_key: Any,
+    col_label: str,
+    can_vectorize: bool,
+    cell_path_prefix: str,
+) -> list[Any] | None:
+    """Convert one DataFrame data or index Series using fast or slow path."""
+    col_dtype = str(series.dtype)
+    if state.collector is not None:
+        state.collector.record_dtype(col_dtype)
+
+    row_count = len(series)
+    if can_vectorize:
+        vec_result = convert_series_vectorized(series, state, path, col_key, col_label)
+        if vec_result is not _FALLBACK_TO_SLOW:
+            state.tick(path, row_count)
+            return vec_result if state.build_output else None
+
+    col_values = _extract_sequence_values(series)
+    slow_col: list[Any] | None = [] if state.build_output else None
+    for row_idx, item in enumerate(col_values):
+        converted = _convert_with_state(
+            item,
+            state,
+            f"{path}[{row_idx}]{cell_path_prefix}",
+            depth + 1,
+            column=col_label,
+            row=row_idx,
+            dtype=col_dtype,
+        )
+        if slow_col is not None:
+            slow_col.append(converted)
+    return slow_col
+
+
+def _register_nested_path(
+    key_path: list[Any],
+    root_node: tuple[set[Any], dict[str, Any]],
+    state: _TraversalState,
+    col_path: str,
+    col_label: str,
+) -> bool:
+    """Validate and register a MultiIndex key path in a nested dictionary trie."""
+    cur_py, cur_json = root_node
+    for lvl_idx, part in enumerate(key_path):
+        json_k = _json_key_repr(part)
+        is_last = lvl_idx == len(key_path) - 1
+        existing = cur_json.get(json_k)
+        if existing is None:
+            if part in cur_py:
+                _record_key_collision(json_k, state, col_path, column=col_label)
+                return False
+            cur_py.add(part)
+            if is_last:
+                cur_json[json_k] = _TRIE_LEAF
+                return True
+            child_node: tuple[set[Any], dict[str, Any]] = (set(), {})
+            cur_json[json_k] = child_node
+            cur_py, cur_json = child_node
+        else:
+            if is_last or existing is _TRIE_LEAF:
+                _record_key_collision(json_k, state, col_path, column=col_label)
+                return False
+            cur_py, cur_json = existing
+    return True
+
+
 def _convert_dataframe(
     df: pd.DataFrame,
     state: _TraversalState,
     path: str,
     depth: int,
 ) -> list[dict[Any, Any]] | None:
-    if (
-        state.collector is not None
-        and len(df) > 0
-        and not _is_default_range_index(df.index)
-    ):
-        state.collector.dropped_index_labels += len(df.index)
-        state.collector.add_issue(
-            code="FS007",
-            severity="info",
-            title="Dropped index labels",
-            message="Non-default DataFrame index labels are omitted in records output.",
-            path=f"{path}.index",
-            suggestion=(
-                "Call df.reset_index() before serializing if index labels "
-                "should be included."
-            ),
-            count=len(df.index),
-            dtype=str(df.index.dtype),
-        )
+    row_count = len(df)
+    has_meaningful_index = row_count > 0 and not _is_default_range_index(df.index)
 
-    col_keys: list[Any] = []
-    seen_py_keys: set[Any] = set()
-    seen_json_keys: set[str] = set()
+    if has_meaningful_index:
+        if state.policy.index == "error":
+            if state.collector is not None:
+                state.collector.add_issue(
+                    code="FS007",
+                    severity="error",
+                    title="Non-default index not allowed",
+                    message=(
+                        "Non-default DataFrame index labels are disallowed "
+                        "under index='error'."
+                    ),
+                    path=f"{path}.index",
+                    suggestion=(
+                        "Pass index='include' (default) to preserve labels, "
+                        "index='drop' to omit them, or call df.reset_index()."
+                    ),
+                    count=len(df.index),
+                    dtype=str(df.index.dtype),
+                )
+            if state.raise_on_error:
+                raise NonDefaultIndexError(f"{path}.index")
+        elif state.policy.index == "drop" and state.collector is not None:
+            state.collector.dropped_index_labels += len(df.index)
+            state.collector.add_issue(
+                code="FS007",
+                severity="warning",
+                title="Dropped index labels",
+                message=(
+                    "Meaningful DataFrame index labels are omitted under index='drop'."
+                ),
+                path=f"{path}.index",
+                suggestion=(
+                    "Use index='include' (default) or df.reset_index() before "
+                    "serializing if index labels should be preserved."
+                ),
+                count=len(df.index),
+                dtype=str(df.index.dtype),
+            )
+
+    root_seen_py: set[Any] = set()
+    root_seen_json: dict[str, Any] = {}
+
+    index_specs: list[tuple[Any, str, pd.Series, str]] = []
+    if has_meaningful_index and state.policy.index == "include":
+        if isinstance(df.index, pd.MultiIndex):
+            idx_pairs = [
+                (
+                    df.index.names[lvl]
+                    if df.index.names[lvl] is not None
+                    else f"level_{lvl}",
+                    pd.Series(df.index.get_level_values(lvl)),
+                )
+                for lvl in range(df.index.nlevels)
+            ]
+        else:
+            idx_name = df.index.name if df.index.name is not None else "index"
+            idx_pairs = [(idx_name, pd.Series(df.index))]
+
+        for raw_idx_key, idx_series in idx_pairs:
+            idx_path = f"{path}.index"
+            idx_label = str(raw_idx_key)
+            idx_key = _convert_key_with_state(
+                raw_idx_key, state, idx_path, column=idx_label
+            )
+            if idx_key is not _DIAG_SKIP:
+                json_idx_key = _json_key_repr(idx_key)
+                if idx_key in root_seen_py or json_idx_key in root_seen_json:
+                    _record_key_collision(
+                        json_idx_key, state, idx_path, column=idx_label
+                    )
+                    idx_key = _DIAG_SKIP
+                else:
+                    root_seen_py.add(idx_key)
+                    root_seen_json[json_idx_key] = _TRIE_LEAF
+            index_specs.append((idx_key, idx_label, idx_series, f"[{idx_key!r}]"))
+
+    is_multiindex_cols = isinstance(df.columns, pd.MultiIndex)
+    is_nested = is_multiindex_cols and state.policy.multiindex_mode == "nest"
+    col_specs: list[tuple[Any, str, list[Any] | None, str]] = []
+    # Flat/joined columns: (col_key, col_label, None, cell_path_prefix).
+    # Nested MultiIndex columns: (col_key_label, col_label, key_path, cell_path_prefix).
+
     for col_idx, col in enumerate(df.columns):
         col_path = f"{path}.columns[{col_idx}]"
-        col_label = str(col)
-        col_key = _convert_key_with_state(col, state, col_path, column=col_label)
-        if col_key is not _DIAG_SKIP:
-            _register_unique_key(
-                col_key,
-                seen_py_keys,
-                seen_json_keys,
-                state,
-                col_path,
-                column=col_label,
-            )
-        col_keys.append((col_key, col_label))
+        if is_multiindex_cols:
+            raw_tuple = col if isinstance(col, tuple) else (col,)
+            converted_parts: list[Any] = []
+            col_label = state.policy.multiindex_sep.join(
+                str(p) for p in raw_tuple if p != ""
+            ) or str(raw_tuple)
+            part_ok = True
+            for part in raw_tuple:
+                if isinstance(part, str):
+                    converted_parts.append(part)
+                else:
+                    c_part = _convert_key_with_state(
+                        part, state, col_path, column=col_label
+                    )
+                    if c_part is _DIAG_SKIP:
+                        part_ok = False
+                        break
+                    converted_parts.append(c_part)
 
-    row_count = len(df)
+            if not part_ok:
+                col_specs.append((_DIAG_SKIP, col_label, None, f"[{col_label!r}]"))
+                continue
+
+            if is_nested:
+                key_path = list(converted_parts)
+                while len(key_path) > 1 and key_path[-1] == "":
+                    key_path.pop()
+                if not _check_depth(depth + len(key_path), state, col_path):
+                    col_specs.append((_DIAG_SKIP, col_label, None, ""))
+                    continue
+                ok = _register_nested_path(
+                    key_path,
+                    (root_seen_py, root_seen_json),
+                    state,
+                    col_path,
+                    col_label,
+                )
+                cell_suffix = "".join(f"[{p!r}]" for p in key_path)
+                col_specs.append(
+                    (
+                        col_label if ok else _DIAG_SKIP,
+                        col_label,
+                        key_path if ok else None,
+                        cell_suffix,
+                    )
+                )
+            else:
+                non_empty = [
+                    _format_multiindex_part(p) for p in converted_parts if p != ""
+                ]
+                joined = (
+                    state.policy.multiindex_sep.join(non_empty) if non_empty else ""
+                )
+                json_k = _json_key_repr(joined)
+                if joined in root_seen_py or json_k in root_seen_json:
+                    _record_key_collision(json_k, state, col_path, column=joined)
+                    col_key: Any = _DIAG_SKIP
+                else:
+                    root_seen_py.add(joined)
+                    root_seen_json[json_k] = _TRIE_LEAF
+                    col_key = joined
+                col_specs.append((col_key, joined, None, f"[{col_key!r}]"))
+        else:
+            col_label = str(col)
+            col_key = _convert_key_with_state(col, state, col_path, column=col_label)
+            if col_key is not _DIAG_SKIP:
+                json_k = _json_key_repr(col_key)
+                if col_key in root_seen_py or json_k in root_seen_json:
+                    _record_key_collision(json_k, state, col_path, column=col_label)
+                    col_key = _DIAG_SKIP
+                else:
+                    root_seen_py.add(col_key)
+                    root_seen_json[json_k] = _TRIE_LEAF
+            col_specs.append((col_key, col_label, None, f"[{col_key!r}]"))
+
     if row_count == 0:
         return [] if state.build_output else None
 
-    records: list[dict[Any, Any]] | None = (
-        [{} for _ in range(row_count)] if state.build_output else None
+    total_cols = len(index_specs) + len(col_specs)
+    has_custom_handlers = bool(state.policy.type_handlers or get_registered_types())
+    within_max_objects = (
+        state.policy.max_objects is None
+        or state.object_count + row_count * total_cols <= state.policy.max_objects
+    )
+    can_vectorize = (
+        not state.force_slow_path and not has_custom_handlers and within_max_objects
     )
 
-    for col_idx, (col_key, col_label) in enumerate(col_keys):
-        series = df.iloc[:, col_idx]
-        col_dtype = str(series.dtype)
-        if state.collector is not None:
-            state.collector.record_dtype(col_dtype)
-        col_values = series.tolist()
-        for row_idx, item in enumerate(col_values):
-            converted = _convert_with_state(
-                item,
-                state,
-                f"{path}[{row_idx}][{col_key!r}]",
-                depth + 1,
-                column=col_label,
-                row=row_idx,
-                dtype=col_dtype,
-            )
-            if records is not None and col_key is not _DIAG_SKIP:
-                records[row_idx][col_key] = converted
+    index_outputs: list[tuple[Any, list[Any]]] = []
+    for idx_key, idx_label, idx_series, idx_suffix in index_specs:
+        converted_col = _convert_series_data(
+            idx_series,
+            state,
+            path,
+            depth,
+            col_key=idx_key,
+            col_label=idx_label,
+            can_vectorize=can_vectorize,
+            cell_path_prefix=idx_suffix,
+        )
+        if (
+            state.build_output
+            and idx_key is not _DIAG_SKIP
+            and converted_col is not None
+        ):
+            index_outputs.append((idx_key, converted_col))
 
-    return records
+    flat_outputs: list[tuple[Any, list[Any]]] = []
+    nested_outputs: list[tuple[list[Any], list[Any]]] = []
+    for col_idx, (col_key, col_label, key_path, cell_suffix) in enumerate(col_specs):
+        series = df.iloc[:, col_idx]
+        converted_col = _convert_series_data(
+            series,
+            state,
+            path,
+            depth,
+            col_key=col_key,
+            col_label=col_label,
+            can_vectorize=can_vectorize,
+            cell_path_prefix=cell_suffix,
+        )
+        if not state.build_output or col_key is _DIAG_SKIP or converted_col is None:
+            continue
+        if key_path is not None:
+            nested_outputs.append((key_path, converted_col))
+        else:
+            flat_outputs.append((col_key, converted_col))
+
+    if not state.build_output:
+        return None
+
+    if not is_nested:
+        all_flat = [*index_outputs, *flat_outputs]
+        if not all_flat:
+            return [{} for _ in range(row_count)]
+        out_keys = [k for k, _ in all_flat]
+        out_cols = [c for _, c in all_flat]
+        return [dict(zip(out_keys, row)) for row in zip(*out_cols)]  # noqa: B905
+
+    rows: list[dict[Any, Any]] = []
+    for row_idx in range(row_count):
+        record: dict[Any, Any] = {}
+        for idx_key, idx_vals in index_outputs:
+            record[idx_key] = idx_vals[row_idx]
+        for key_path, col_vals in nested_outputs:
+            target = record
+            for part in key_path[:-1]:
+                nxt = target.get(part)
+                if nxt is None:
+                    nxt = {}
+                    target[part] = nxt
+                target = nxt
+            target[key_path[-1]] = col_vals[row_idx]
+        rows.append(record)
+    return rows
 
 
 def _convert_dict(
@@ -740,6 +1177,43 @@ def _convert_with_state(
     dtype: str | None = None,
 ) -> Any:
     state.tick(path)
+
+    custom_handler = _find_custom_handler(value, state.policy)
+    if custom_handler is not None:
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            converted_custom = custom_handler(value)
+            return _convert_with_state(
+                converted_custom,
+                state,
+                path,
+                depth + 1,
+                column=column,
+                row=row,
+                dtype=dtype,
+            )
+        finally:
+            state.seen.remove(obj_id)
+
+    if isinstance(value, enum.Enum):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        return _convert_with_state(
+            value.value, state, path, depth + 1, column=column, row=row, dtype=dtype
+        )
+
     scalar = _convert_scalar_with_state(
         value, state, path, column=column, row=row, dtype=dtype
     )
@@ -747,6 +1221,9 @@ def _convert_with_state(
         return scalar
 
     if isinstance(value, np.ndarray):
+        _record_converted_type(
+            state, "ndarray", path, dtype=str(value.dtype), emit_issue=False
+        )
         if (value.ndim > 0 or value.dtype.kind == "O") and not _check_depth(
             depth + 1, state, path
         ):
@@ -765,6 +1242,7 @@ def _convert_with_state(
         return _convert_ndarray_inner(value, state, path, depth)
 
     if isinstance(value, pd.DataFrame):
+        _record_converted_type(state, "DataFrame", path, emit_issue=False)
         if not _check_depth(depth + 1, state, path):
             return None
         obj_id = id(value)
@@ -778,6 +1256,9 @@ def _convert_with_state(
             state.seen.remove(obj_id)
 
     if isinstance(value, (pd.Series, pd.Index, pd.Categorical)):
+        _record_converted_type(
+            state, type(value).__name__, path, dtype=str(value.dtype), emit_issue=False
+        )
         if not _check_depth(depth + 1, state, path):
             return None
         obj_id = id(value)
@@ -786,18 +1267,39 @@ def _convert_with_state(
             return None
         if state.collector is not None:
             state.collector.record_dtype(value.dtype)
-            if (
-                isinstance(value, pd.Series)
-                and len(value) > 0
-                and not _is_default_range_index(value.index)
-            ):
+        if (
+            isinstance(value, pd.Series)
+            and len(value) > 0
+            and not _is_default_range_index(value.index)
+        ):
+            if state.policy.index == "error":
+                if state.collector is not None:
+                    state.collector.add_issue(
+                        code="FS007",
+                        severity="error",
+                        title="Non-default index not allowed",
+                        message=(
+                            "Non-default Series index labels cannot be omitted "
+                            "under index='error'."
+                        ),
+                        path=f"{path}.index",
+                        suggestion=(
+                            "Convert the Series with .to_dict() or pass "
+                            "index='drop' / index='include'."
+                        ),
+                        count=len(value.index),
+                        dtype=str(value.index.dtype),
+                    )
+                if state.raise_on_error:
+                    raise NonDefaultIndexError(f"{path}.index")
+            elif state.collector is not None:
                 state.collector.dropped_index_labels += len(value.index)
                 state.collector.add_issue(
                     code="FS007",
-                    severity="info",
+                    severity="warning",
                     title="Dropped index labels",
                     message=(
-                        "Non-default Series index labels are omitted in list output."
+                        "Meaningful Series index labels are omitted in list output."
                     ),
                     path=f"{path}.index",
                     suggestion=(
@@ -811,7 +1313,7 @@ def _convert_with_state(
         try:
             items = [
                 _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
-                for idx, item in enumerate(value.tolist())
+                for idx, item in enumerate(_extract_sequence_values(value))
             ]
             return items if state.build_output else None
         finally:
@@ -844,6 +1346,65 @@ def _convert_with_state(
                 for idx, item in enumerate(value)
             ]
             return items if state.build_output else None
+        finally:
+            state.seen.remove(obj_id)
+
+    if isinstance(value, (set, frozenset)):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        try:
+            ordered = sorted(value)
+        except TypeError:
+            ordered = list(value)
+        items = [
+            _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
+            for idx, item in enumerate(ordered)
+        ]
+        return items if state.build_output else None
+
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            dc_dict = {
+                f.name: getattr(value, f.name) for f in dataclasses.fields(value)
+            }
+            return _convert_dict(dc_dict, state, path, depth)
+        finally:
+            state.seen.remove(obj_id)
+
+    pydantic_mod = sys.modules.get("pydantic")
+    if pydantic_mod is not None and isinstance(value, pydantic_mod.BaseModel):
+        if not _check_depth(depth + 1, state, path):
+            return None
+        obj_id = id(value)
+        if obj_id in state.seen:
+            _record_cycle(state, path)
+            return None
+        _record_converted_type(
+            state, type(value).__name__, path, column=column, row=row, dtype=dtype
+        )
+        state.seen.add(obj_id)
+        try:
+            if state.policy.decimal_mode == "str":
+                try:
+                    dumped = value.model_dump(mode="json")
+                except Exception:
+                    dumped = value.model_dump()
+            else:
+                dumped = value.model_dump()
+            return _convert_with_state(dumped, state, path, depth + 1)
         finally:
             state.seen.remove(obj_id)
 

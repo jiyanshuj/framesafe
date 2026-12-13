@@ -2,7 +2,7 @@
 
 Measures wall-clock time and peak traced Python memory separately across
 homogeneous (finite numeric/string) and realistic (NA, NaN, inf, tz Timestamp)
-DataFrames.
+DataFrames at 10,000, 100,000, and 1,000,000 rows.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _make_realistic_df(rows: int) -> pd.DataFrame:
     )
 
 
-def _measure_time_ms(fn: Callable[[], Any], repeats: int = 5) -> float:
+def _measure_time_ms(fn: Callable[[], Any], repeats: int = 3) -> float:
     fn()  # Warm up
     times: list[float] = []
     for _ in range(repeats):
@@ -76,15 +76,13 @@ def _measure_peak_kib(fn: Callable[[], Any]) -> float:
     return peak / 1024.0
 
 
-def run_suite(title: str, df: pd.DataFrame, *, include_stdlib: bool) -> None:
+def run_suite(
+    title: str, df: pd.DataFrame, *, include_stdlib: bool, repeats: int = 3
+) -> None:
     print(f"\n=== {title} (rows={len(df)}, cols={len(df.columns)}) ===")
     cases: list[tuple[str, Callable[[], Any]]] = [
         ("framesafe.serialize", lambda: framesafe.serialize(df)),
         ("framesafe.inspect", lambda: framesafe.inspect(df)),
-        (
-            "framesafe.serialize_with_report",
-            lambda: framesafe.serialize_with_report(df),
-        ),
         ("framesafe.dumps", lambda: framesafe.dumps(df)),
         (
             "pandas.to_json(records, iso)",
@@ -107,22 +105,24 @@ def run_suite(title: str, df: pd.DataFrame, *, include_stdlib: bool) -> None:
         )
 
     for name, fn in cases:
-        ms = _measure_time_ms(fn)
+        ms = _measure_time_ms(fn, repeats=repeats)
         peak_kib = _measure_peak_kib(fn)
-        print(f"{name:<36} {ms:8.2f} ms   peak={peak_kib:9.1f} KiB")
+        print(f"{name:<36} {ms:8.2f} ms   peak={peak_kib:10.1f} KiB")
 
 
 def main() -> None:
-    for size in (1_000, 10_000):
+    for size, repeats in ((10_000, 3), (100_000, 3), (1_000_000, 1)):
         run_suite(
             "Homogeneous finite DataFrame",
             _make_homogeneous_df(size),
-            include_stdlib=True,
+            include_stdlib=(size <= 100_000),
+            repeats=repeats,
         )
         run_suite(
             "Realistic DataFrame (NA, NaN, inf, tz Timestamp)",
             _make_realistic_df(size),
             include_stdlib=False,
+            repeats=repeats,
         )
 
 

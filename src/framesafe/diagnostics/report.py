@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Literal, TextIO
@@ -86,6 +87,7 @@ class DiagnosticReport:
     issues: tuple[DiagnosticIssue, ...]
     transformations: TransformationSummary
     dtypes: dict[str, int] = field(default_factory=dict)
+    converted_types: dict[str, int] = field(default_factory=dict)
     truncated: bool = False
     _has_errors: bool | None = field(default=None, repr=False)
 
@@ -120,9 +122,74 @@ class DiagnosticReport:
             "info_count": len(self.infos),
             "truncated": self.truncated,
             "dtypes": dict(self.dtypes),
+            "converted_types": dict(self.converted_types),
             "transformations": self.transformations.to_dict(),
             "issues": [issue.to_dict() for issue in self.issues],
         }
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        """Serialize this diagnostic report as a strict JSON string."""
+        return json.dumps(self.to_dict(), allow_nan=False, indent=indent)
+
+    def to_markdown(self) -> str:
+        """Format this diagnostic report as GitHub-flavored Markdown."""
+
+        def _md_cell(value: str) -> str:
+            return value.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+
+        status = "Serializable" if self.is_serializable else "Not serializable"
+        lines = [
+            "# FrameSafe Doctor Report",
+            "",
+            f"- **Status:** {status}",
+            (
+                f"- **Summary:** {len(self.errors)} errors, "
+                f"{len(self.warnings)} warnings, {len(self.infos)} info"
+            ),
+        ]
+        if self.truncated:
+            lines.append("- **Truncated:** Additional issues omitted by `max_issues`.")
+
+        lines.append("")
+        if not self.issues:
+            lines.append("No issues detected.")
+        else:
+            lines.extend(
+                [
+                    "## Issues",
+                    "",
+                    "| Code | Severity | Location | Affected | Details | Suggestion |",
+                    "| --- | --- | --- | ---: | --- | --- |",
+                ]
+            )
+            for issue in self.issues:
+                location = (
+                    f"column `{issue.column}`"
+                    if issue.column is not None
+                    else f"`{issue.path}`"
+                )
+                lines.append(
+                    f"| `{_md_cell(issue.code)}` "
+                    f"| `{_md_cell(issue.severity.upper())}` "
+                    f"| {_md_cell(location)} "
+                    f"| {issue.count} "
+                    f"| **{_md_cell(issue.title)}:** {_md_cell(issue.message)} "
+                    f"| {_md_cell(issue.suggestion)} |"
+                )
+
+        non_zero_transforms = [
+            (key, val)
+            for key, val in self.transformations.to_dict().items()
+            if val > 0 and key != "objects_visited"
+        ]
+        if non_zero_transforms or self.converted_types:
+            lines.extend(["", "## Transformations & Converted Types", ""])
+            for key, val in non_zero_transforms:
+                lines.append(f"- `{key}`: {val}")
+            for type_name, count in sorted(self.converted_types.items()):
+                lines.append(f"- `{type_name}`: {count}")
+
+        return "\n".join(lines)
 
     def format(self) -> str:
         """Format a human-readable FrameSafe Doctor report."""
@@ -202,6 +269,7 @@ class DiagnosticCollector:
         self.truncated = False
         self.has_errors = False
         self.dtypes: dict[str, int] = {}
+        self.converted_types: dict[str, int] = {}
 
         # Transformation / loss counters
         self.nan_to_null = 0
@@ -220,6 +288,9 @@ class DiagnosticCollector:
     def record_dtype(self, dtype: object) -> None:
         key = str(dtype)
         self.dtypes[key] = self.dtypes.get(key, 0) + 1
+
+    def record_converted_type(self, type_name: str, count: int = 1) -> None:
+        self.converted_types[type_name] = self.converted_types.get(type_name, 0) + count
 
     def add_issue(
         self,
@@ -313,6 +384,7 @@ class DiagnosticCollector:
             issues=issues,
             transformations=summary,
             dtypes=dict(self.dtypes),
+            converted_types=dict(self.converted_types),
             truncated=self.truncated,
             _has_errors=self.has_errors,
         )

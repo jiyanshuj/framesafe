@@ -7,11 +7,19 @@ from typing import Any
 from .config import (
     DEFAULT_POLICY,
     JS_MAX_SAFE_INTEGER,
+    BytesMode,
     DatetimeMode,
+    DecimalMode,
+    Float32Mode,
+    IndexMode,
     InfinityMode,
     JsIntegerMode,
     MissingMode,
+    MultiIndexMode,
     SerializationPolicy,
+    clear_registered_types,
+    register_type,
+    unregister_type,
 )
 from .diagnostics import (
     DiagnosticIssue,
@@ -28,6 +36,7 @@ from .exceptions import (
     MaxObjectsExceededError,
     MaxOutputSizeExceededError,
     MissingValueError,
+    NonDefaultIndexError,
     NonFiniteValueError,
     UnsafeIntegerError,
     UnsupportedTypeError,
@@ -40,17 +49,21 @@ from .serializer import (
     to_json_compatible,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DEFAULT_POLICY",
     "JS_MAX_SAFE_INTEGER",
+    "BytesMode",
     "DatetimeMode",
+    "DecimalMode",
     "DiagnosticIssue",
     "DiagnosticReport",
     "ExtendedPrecisionFloatError",
+    "Float32Mode",
     "FrameSafeError",
     "FrameSafeResponse",
+    "IndexMode",
     "InfinityMode",
     "JsIntegerMode",
     "KeyCollisionError",
@@ -59,6 +72,8 @@ __all__ = [
     "MaxOutputSizeExceededError",
     "MissingMode",
     "MissingValueError",
+    "MultiIndexMode",
+    "NonDefaultIndexError",
     "NonFiniteValueError",
     "SerializationPolicy",
     "SerializationResult",
@@ -67,11 +82,14 @@ __all__ = [
     "UnsafeIntegerError",
     "UnsupportedTypeError",
     "__version__",
+    "clear_registered_types",
     "dumps",
     "inspect",
+    "register_type",
     "serialize",
     "serialize_with_report",
     "to_json_compatible",
+    "unregister_type",
 ]
 
 

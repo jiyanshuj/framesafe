@@ -71,7 +71,11 @@ class MaxObjectsExceededError(FrameSafeError, ValueError):
     def __init__(self, max_objects: int, path: str = "$") -> None:
         self.max_objects = max_objects
         self.path = path
-        super().__init__(f"Maximum object count ({max_objects}) exceeded at {path}.")
+        super().__init__(
+            f"Maximum object count ({max_objects}) exceeded at {path}. "
+            "Pass max_objects=None or increase SerializationPolicy(max_objects=...) "
+            "to allow larger payloads."
+        )
 
 
 class MaxOutputSizeExceededError(FrameSafeError, ValueError):
@@ -105,4 +109,15 @@ class ExtendedPrecisionFloatError(FrameSafeError, ValueError):
         super().__init__(
             f"Extended-precision NumPy float at {path} cannot be represented in "
             "IEEE-754 float64 without precision loss or overflow."
+        )
+
+
+class NonDefaultIndexError(FrameSafeError, ValueError):
+    """Raised when a non-default DataFrame index is encountered with index='error'."""
+
+    def __init__(self, path: str = "$") -> None:
+        self.path = path
+        super().__init__(
+            f"Non-default index encountered at {path} with index='error'. "
+            "Pass index='include' to preserve index labels or index='drop' to omit."
         )

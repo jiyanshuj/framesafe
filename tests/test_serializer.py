@@ -15,6 +15,7 @@ from framesafe import (
     MaxDepthExceededError,
     MaxObjectsExceededError,
     MaxOutputSizeExceededError,
+    NonDefaultIndexError,
     SerializationPolicy,
     UnsafeIntegerError,
     UnsupportedTypeError,
@@ -52,7 +53,9 @@ def test_dataframe_to_records_and_dumps() -> None:
 def test_dataframe_empty_and_zero_columns() -> None:
     assert serialize(pd.DataFrame()) == []
     assert serialize(pd.DataFrame(columns=["a", "b"])) == []
-    assert serialize(pd.DataFrame(index=[0, 1])) == [{}, {}]
+    assert serialize(pd.DataFrame(index=pd.RangeIndex(0, 2))) == [{}, {}]
+    assert serialize(pd.DataFrame(index=[0, 1])) == [{"index": 0}, {"index": 1}]
+    assert serialize(pd.DataFrame(index=[0, 1]), index="drop") == [{}, {}]
 
 
 def test_dataframe_mixed_dtypes_and_precision() -> None:
@@ -102,11 +105,73 @@ def test_dataframe_python_equivalent_columns_raise_key_collision(
 def test_dataframe_multiindex() -> None:
     mi_cols = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
     df_mi_cols = pd.DataFrame([[1, 2]], columns=mi_cols)
-    with pytest.raises(UnsupportedTypeError, match=r"columns\[0\]"):
-        serialize(df_mi_cols)
+    assert serialize(df_mi_cols) == [{"a_x": 1, "a_y": 2}]
+    assert serialize(df_mi_cols, multiindex_sep=".") == [{"a.x": 1, "a.y": 2}]
+    assert serialize(df_mi_cols, multiindex_mode="nest") == [{"a": {"x": 1, "y": 2}}]
 
-    df_mi_rows = pd.DataFrame({"v": [1, 2]}, index=mi_cols)
-    assert serialize(df_mi_rows) == [{"v": 1}, {"v": 2}]
+    # Mixed-depth columns with trailing empty labels trim cleanly in both modes.
+    mixed_cols = pd.MultiIndex.from_tuples(
+        [("id", ""), ("metrics", "f1"), ("metrics", "loss")]
+    )
+    df_mixed = pd.DataFrame([[7, np.float32(0.1), np.nan]], columns=mixed_cols)
+    assert serialize(df_mixed) == [{"id": 7, "metrics_f1": 0.1, "metrics_loss": None}]
+    assert serialize(df_mixed, multiindex_mode="nest") == [
+        {"id": 7, "metrics": {"f1": 0.1, "loss": None}}
+    ]
+
+    # Joined and nested MultiIndex collisions are still caught cleanly.
+    dup_join = pd.DataFrame(
+        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", "b"), ("a_b", "")])
+    )
+    with pytest.raises(KeyCollisionError):
+        serialize(dup_join)
+    dup_nest = pd.DataFrame(
+        [[1, 2]], columns=pd.MultiIndex.from_tuples([("a", ""), ("a", "x")])
+    )
+    with pytest.raises(KeyCollisionError):
+        serialize(dup_nest, multiindex_mode="nest")
+
+    # Non-default single & MultiIndex row indexes preserve data by default.
+    df_named_idx = pd.DataFrame(
+        {"price": [10.0, 20.0]},
+        index=pd.Index(["AAPL", "MSFT"], name="ticker"),
+    )
+    assert serialize(df_named_idx) == [
+        {"ticker": "AAPL", "price": 10.0},
+        {"ticker": "MSFT", "price": 20.0},
+    ]
+    assert serialize(df_named_idx, index="drop") == [{"price": 10.0}, {"price": 20.0}]
+    with pytest.raises(NonDefaultIndexError):
+        serialize(df_named_idx, index="error")
+
+    mi_rows = pd.MultiIndex.from_tuples(
+        [("US", "AAPL"), ("EU", "SAP")],
+        names=["region", "ticker"],
+    )
+    df_mi_rows = pd.DataFrame([[1, 2], [3, 4]], index=mi_rows, columns=mi_cols)
+    assert serialize(df_mi_rows) == [
+        {"region": "US", "ticker": "AAPL", "a_x": 1, "a_y": 2},
+        {"region": "EU", "ticker": "SAP", "a_x": 3, "a_y": 4},
+    ]
+    assert serialize(df_mi_rows, multiindex_mode="nest") == [
+        {"region": "US", "ticker": "AAPL", "a": {"x": 1, "y": 2}},
+        {"region": "EU", "ticker": "SAP", "a": {"x": 3, "y": 4}},
+    ]
+    assert serialize(df_mi_rows, index="drop") == [
+        {"a_x": 1, "a_y": 2},
+        {"a_x": 3, "a_y": 4},
+    ]
+
+    # Unnamed MultiIndex levels expand to level_0/level_1 cleanly.
+    unnamed_mi = pd.MultiIndex.from_tuples([("a", "x"), ("b", "y")])
+    assert serialize(pd.DataFrame({"v": [1, 2]}, index=unnamed_mi)) == [
+        {"level_0": "a", "level_1": "x", "v": 1},
+        {"level_0": "b", "level_1": "y", "v": 2},
+    ]
+    colliding_idx = pd.DataFrame({"index": [10]}, index=["row1"])
+    with pytest.raises(KeyCollisionError):
+        serialize(colliding_idx)
+
     assert serialize(mi_cols) == [["a", "x"], ["a", "y"]]
 
 
@@ -189,6 +254,13 @@ def test_serialization_policy_configuration_and_validation() -> None:
         SerializationPolicy(inf_mode="drop")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid nan_mode"):
         SerializationPolicy(nan_mode="drop")  # type: ignore[arg-type]
+    assert SerializationPolicy(decimal_mode="float").decimal_mode == "float"
+    assert SerializationPolicy(bytes_mode="error").bytes_mode == "error"
+
+    with pytest.raises(ValueError, match="Invalid decimal_mode"):
+        SerializationPolicy(decimal_mode="int")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid bytes_mode"):
+        SerializationPolicy(bytes_mode="hex")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid datetime_mode"):
         SerializationPolicy(datetime_mode="rfc")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid max_depth"):
@@ -259,8 +331,17 @@ def test_js_safe_integer_modes_and_resource_limits() -> None:
     with pytest.raises(UnsafeIntegerError, match=r"\$\['id'\]"):
         serialize(payload, js_safe_integers="error")
 
-    with pytest.raises(MaxObjectsExceededError, match=r"Maximum object count \(3\)"):
+    with pytest.raises(
+        MaxObjectsExceededError,
+        match=r"Maximum object count \(3\).*max_objects=None",
+    ):
         serialize([1, 2, 3, 4], max_objects=3)
+
+    # Default policy allows >1M objects (e.g., 1M x 8 DataFrame) without opt-in limit
+    big_df = pd.DataFrame(
+        {f"c{i}": np.arange(1_000_000, dtype=np.int64) for i in range(8)}
+    )
+    assert len(serialize(big_df)) == 1_000_000
 
     with pytest.raises(
         MaxOutputSizeExceededError, match=r"max_output_bytes \(5 bytes\)"
@@ -273,9 +354,6 @@ def test_js_safe_integer_modes_and_resource_limits() -> None:
     [
         (1 + 2j, "complex"),
         (np.complex128(1 + 2j), "complex128"),
-        ({1, 2, 3}, "set"),
-        (b"raw-bytes", "bytes"),
-        (np.bytes_(b"np-bytes"), "bytes_"),
         (_CustomObject(), "_CustomObject"),
     ],
 )
@@ -292,6 +370,13 @@ def test_unsupported_types_raise_descriptive_error(
     assert isinstance(err, FrameSafeError)
     assert expected_type in str(err)
     assert "$['outer'][0]['inner']" in str(err)
+
+
+def test_bytes_mode_error_rejects_bytes() -> None:
+    with pytest.raises(UnsupportedTypeError, match="bytes"):
+        serialize(b"raw-bytes", bytes_mode="error")
+    with pytest.raises(UnsupportedTypeError, match="bytes_"):
+        serialize(np.bytes_(b"np-bytes"), bytes_mode="error")
 
 
 def test_unsupported_dict_key_and_dataframe_cell() -> None:
