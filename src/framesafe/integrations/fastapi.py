@@ -460,19 +460,98 @@ def _make_framesafe_route_class(
     return _FrameSafeAPIRoute
 
 
+def _wrap_effective_context(ctx: Any, policy: SerializationPolicy) -> None:
+    """Attach FrameSafe conversion to a FastAPI ``_EffectiveRouteContext``."""
+    if ctx is None or not isinstance(getattr(ctx, "original_route", None), APIRoute):
+        return
+    if getattr(ctx, "_framesafe_policy", None) is policy:
+        return
+    ctx._framesafe_policy = policy
+    _wrap_route_dependant(ctx, policy)
+    ctx_var = getattr(_fastapi_routing, "_effective_route_context_var", None)
+    if ctx_var is not None:
+        token = ctx_var.set(ctx)
+        try:
+            ctx.app = request_response(ctx.original_route.get_route_handler())
+        finally:
+            ctx_var.reset(token)
+
+
+def _attach_included_router_wrapper(
+    included_router: Any,
+    policy: SerializationPolicy,
+) -> None:
+    """Wrap an ``_IncludedRouter`` entry without mutating the source child router."""
+    orig_build = getattr(
+        included_router._build_effective_context,
+        "__framesafe_orig_build__",
+        included_router._build_effective_context,
+    )
+
+    def _build_with_framesafe(route: Any) -> Any:
+        ctx = orig_build(route)
+        _wrap_effective_context(ctx, policy)
+        return ctx
+
+    _build_with_framesafe.__framesafe_orig_build__ = orig_build  # type: ignore[attr-defined]
+    included_router._build_effective_context = _build_with_framesafe
+
+    orig_candidates = getattr(
+        included_router.effective_candidates,
+        "__framesafe_orig_candidates__",
+        included_router.effective_candidates,
+    )
+
+    def _candidates_with_framesafe() -> Any:
+        candidates = orig_candidates()
+        for candidate in candidates:
+            if hasattr(candidate, "original_router") and hasattr(
+                candidate, "_build_effective_context"
+            ):
+                _attach_included_router_wrapper(candidate, policy)
+        return candidates
+
+    _candidates_with_framesafe.__framesafe_orig_candidates__ = orig_candidates  # type: ignore[attr-defined]
+    included_router.effective_candidates = _candidates_with_framesafe
+
+    if hasattr(included_router, "effective_low_priority_routes"):
+        orig_low = getattr(
+            included_router.effective_low_priority_routes,
+            "__framesafe_orig_low__",
+            included_router.effective_low_priority_routes,
+        )
+
+        def _low_with_framesafe() -> Any:
+            routes = orig_low()
+            for item in routes:
+                _wrap_effective_context(item, policy)
+            return routes
+
+        _low_with_framesafe.__framesafe_orig_low__ = orig_low  # type: ignore[attr-defined]
+        included_router.effective_low_priority_routes = _low_with_framesafe
+
+    if hasattr(included_router, "_effective_candidates_version"):
+        included_router._effective_candidates_version = None
+    if hasattr(included_router, "_effective_low_priority_routes_version"):
+        included_router._effective_low_priority_routes_version = None
+
+
+def _install_on_route_entry(route: Any, policy: SerializationPolicy) -> None:
+    """Attach FrameSafe conversion to a direct ``APIRoute`` or ``_IncludedRouter``."""
+    if isinstance(route, APIRoute):
+        _attach_route_handler(route, policy)
+        route.app = request_response(route.get_route_handler())
+    elif hasattr(route, "original_router") and hasattr(
+        route, "_build_effective_context"
+    ):
+        _attach_included_router_wrapper(route, policy)
+
+
 def _install_on_router(
     router: APIRouter,
     policy: SerializationPolicy,
-    *,
-    _visited: set[int] | None = None,
 ) -> None:
-    """Configure FrameSafe conversion on ``router`` and its included sub-routers."""
-    visited = _visited if _visited is not None else set()
-    router_id = id(router)
-    if router_id in visited:
-        return
-    visited.add(router_id)
-
+    """Configure FrameSafe conversion on ``router`` without mutating child routers."""
     router.route_class = _make_framesafe_route_class(router.route_class, policy)
 
     route_lists: list[Any] = [router.routes]
@@ -482,17 +561,7 @@ def _install_on_router(
 
     for route_list in route_lists:
         for route in route_list:
-            if isinstance(route, APIRoute):
-                _attach_route_handler(route, policy)
-                route.app = request_response(route.get_route_handler())
-            else:
-                original_router = getattr(route, "original_router", None)
-                if isinstance(original_router, APIRouter):
-                    _install_on_router(original_router, policy, _visited=visited)
-                    if hasattr(route, "_effective_candidates_version"):
-                        route._effective_candidates_version = None
-                    if hasattr(route, "_effective_low_priority_routes_version"):
-                        route._effective_low_priority_routes_version = None
+            _install_on_route_entry(route, policy)
 
     mark_changed = getattr(router, "_mark_routes_changed", None)
     if callable(mark_changed):
@@ -508,8 +577,18 @@ def _install_on_router(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        _install_on_router(sub_router, policy)
-        return orig_include(sub_router, *args, **kwargs)
+        prev_ids = {id(r) for r in router.routes}
+        prev_low_ids = {id(r) for r in getattr(router, "_low_priority_routes", ())}
+        result = orig_include(sub_router, *args, **kwargs)
+        for route in router.routes:
+            if id(route) not in prev_ids:
+                _install_on_route_entry(route, policy)
+        for route in getattr(router, "_low_priority_routes", ()):
+            if id(route) not in prev_low_ids:
+                _install_on_route_entry(route, policy)
+        if callable(mark_changed):
+            mark_changed()
+        return result
 
     _include_router_with_framesafe.__framesafe_orig__ = orig_include  # type: ignore[attr-defined]
     router.include_router = _include_router_with_framesafe  # type: ignore[method-assign]
@@ -532,9 +611,14 @@ def install(
     structures containing them without wrapping in ``FrameSafeResponse``.
 
     Notes:
-        * Only routes on this ``app`` / ``router`` instance are configured;
-          FastAPI and Starlette classes/functions are never monkey-patched
-          globally.
+        * Only routes registered on (or included into) this ``app`` / ``router``
+          instance are configured; shared child ``APIRouter`` instances and
+          global FastAPI/Starlette classes are never mutated.
+        * FastAPI preserves its native ``include_router()`` semantics across
+          versions: older FastAPI releases (such as ``0.100.x``) snapshot a
+          child router's routes when ``include_router()`` is called, whereas
+          newer FastAPI releases resolve routes added to an included child
+          router later dynamically.
         * ``response_model`` validation, response filtering (``include``,
           ``exclude``, ``exclude_none``, ``exclude_unset``, ``by_alias``), and
           ORM ``from_attributes`` continue to work normally.

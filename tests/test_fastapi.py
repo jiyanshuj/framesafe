@@ -8,12 +8,14 @@ import logging
 import sys
 from typing import Any
 
+import fastapi.routing as fastapi_routing
 import numpy as np
 import pandas as pd
 import pytest
-from fastapi import APIRouter, FastAPI, Response
+from fastapi import APIRouter, Depends, FastAPI, Response
 from fastapi.exceptions import ResponseValidationError
 from fastapi.responses import PlainTextResponse
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -213,9 +215,177 @@ def test_install_routes_before_and_after_and_included_routers() -> None:
         "ts": "2026-01-01T00:00:00+00:00",
     }
 
+    # Uninstalled control app verifies native FastAPI routing semantics for
+    # routes added to a child router after include_router().
+    control_app = FastAPI()
+    control_sub = APIRouter(prefix="/sub-control")
+
+    @control_sub.get("/early")
+    def control_early() -> dict[str, str]:
+        return {"ok": "early"}
+
+    control_app.include_router(control_sub)
+
+    @control_sub.get("/late")
+    def control_late() -> dict[str, str]:
+        return {"ok": "late"}
+
+    supports_late_child_routes = hasattr(fastapi_routing, "_IncludedRouter")
+    control_late_resp = TestClient(control_app).get("/sub-control/late")
+    assert control_late_resp.status_code == (200 if supports_late_child_routes else 404)
+
     assert client.get("/plain-response").text == "ok"
     assert client.get("/sub-after/nd").json() == [1, 2, 3]
-    assert client.get("/sub-after/late").json() == [{"k": "v"}]
+
+    late_resp = client.get("/sub-after/late")
+    if supports_late_child_routes:
+        assert late_resp.status_code == 200
+        assert late_resp.json() == [{"k": "v"}]
+    else:
+        assert late_resp.status_code == 404
+
+
+def test_shared_router_policy_isolation_and_nested_routers() -> None:
+    def get_tag() -> str:
+        return "dep-ok"
+
+    shared = APIRouter(prefix="/shared")
+    nested = APIRouter(prefix="/nested")
+
+    @nested.get("/data", status_code=201)
+    def nested_data(response: Response, tag: str = Depends(get_tag)) -> Any:
+        response.headers["X-Shared"] = "ok"
+        return {
+            "tag": tag,
+            "inf": np.inf,
+            "df": pd.DataFrame({"p": np.array([0.1], dtype=np.float32)}),
+        }
+
+    shared.include_router(nested)
+
+    @shared.get("/vec")
+    async def shared_vec() -> Any:
+        return np.array([1, 2], dtype=np.int64)
+
+    # Order A: install() before include_router()
+    app_err = FastAPI()
+    install(app_err, policy=SerializationPolicy(inf_mode="error"))
+    app_err.include_router(shared)
+
+    app_null = FastAPI()
+    install(app_null, policy=SerializationPolicy(inf_mode="null"))
+    app_null.include_router(shared)
+
+    app_str = FastAPI()
+    install(app_str, policy=SerializationPolicy(inf_mode="string"))
+    app_str.include_router(shared)
+
+    app_plain = FastAPI()
+    app_plain.include_router(shared)
+
+    # Shared router itself must never be mutated by parent installations.
+    assert shared.route_class is APIRoute
+    assert nested.route_class is APIRoute
+
+    with pytest.raises(NonFiniteValueError):
+        TestClient(app_err).get("/shared/nested/data")
+
+    null_resp = TestClient(app_null).get("/shared/nested/data")
+    assert null_resp.status_code == 201
+    assert null_resp.headers["x-shared"] == "ok"
+    assert null_resp.json() == {
+        "tag": "dep-ok",
+        "inf": None,
+        "df": [{"p": 0.1}],
+    }
+    assert TestClient(app_null).get("/shared/vec").json() == [1, 2]
+
+    str_resp = TestClient(app_str).get("/shared/nested/data")
+    assert str_resp.status_code == 201
+    assert str_resp.json()["inf"] == "Infinity"
+
+    with pytest.raises(ValueError):
+        TestClient(app_plain).get("/shared/vec")
+
+    # Order B: include_router() before install() preserves per-app policy isolation too.
+    app_before_err = FastAPI()
+    app_before_err.include_router(shared)
+    install(app_before_err, policy=SerializationPolicy(inf_mode="error"))
+
+    app_before_null = FastAPI()
+    app_before_null.include_router(shared)
+    install(app_before_null, policy=SerializationPolicy(inf_mode="null"))
+
+    with pytest.raises(NonFiniteValueError):
+        TestClient(app_before_err).get("/shared/nested/data")
+    assert TestClient(app_before_null).get("/shared/nested/data").json()["inf"] is None
+
+
+def test_install_preserves_custom_route_class_and_dependencies() -> None:
+    class _CustomHeaderRoute(APIRoute):
+        def get_route_handler(self) -> Any:
+            original_handler = super().get_route_handler()
+
+            async def _handler(request: Any) -> Any:
+                resp = await original_handler(request)
+                resp.headers["X-Custom-Route"] = "preserved"
+                return resp
+
+            return _handler
+
+    def resolve_source() -> str:
+        return "model-v3"
+
+    app = FastAPI()
+    app.router.route_class = _CustomHeaderRoute
+
+    @app.get(
+        "/before-custom",
+        status_code=202,
+        response_model=_RowModel,
+        response_model_exclude_none=True,
+    )
+    def before_custom(
+        response: Response,
+        source: str = Depends(resolve_source),
+    ) -> Any:
+        response.headers["X-Endpoint"] = source
+        return {"id": np.int64(1), "score": np.float32(0.1), "extra_secret": None}
+
+    install(app)
+
+    @app.get("/after-custom")
+    def after_custom(source: str = Depends(resolve_source)) -> Any:
+        return {"source": source, "arr": np.array([1, 2], dtype=np.int64)}
+
+    custom_sub = APIRouter(prefix="/custom-sub", route_class=_CustomHeaderRoute)
+
+    @custom_sub.get("/df")
+    def sub_df(source: str = Depends(resolve_source)) -> Any:
+        return {
+            "source": source,
+            "rows": pd.DataFrame({"p": pd.Series([0.2], dtype="float32")}),
+        }
+
+    app.include_router(custom_sub)
+
+    client = TestClient(app)
+
+    r1 = client.get("/before-custom")
+    assert r1.status_code == 202
+    assert r1.headers["x-custom-route"] == "preserved"
+    assert r1.headers["x-endpoint"] == "model-v3"
+    assert r1.json() == {"id": 1, "score": 0.1}
+
+    r2 = client.get("/after-custom")
+    assert r2.status_code == 200
+    assert r2.headers["x-custom-route"] == "preserved"
+    assert r2.json() == {"source": "model-v3", "arr": [1, 2]}
+
+    r3 = client.get("/custom-sub/df")
+    assert r3.status_code == 200
+    assert r3.headers["x-custom-route"] == "preserved"
+    assert r3.json() == {"source": "model-v3", "rows": [{"p": 0.2}]}
 
 
 def test_install_preserves_response_model_validation_and_filtering() -> None:

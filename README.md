@@ -148,8 +148,8 @@ def manual_predictions() -> FrameSafeResponse:
 
 ### Important FastAPI Caveats
 
-1. **Zero-friction setup (`install(app, policy=...)`) preserves `response_model`:**
-   `install(app)` configures route conversion only for that `FastAPI` / `APIRouter` instance (with no global monkey-patching) and runs *before* `response_model` validation and response filtering (`include`, `exclude`, `exclude_none`, `exclude_unset`, `by_alias`).
+1. **Zero-friction setup (`install(app, policy=...)`) preserves FastAPI semantics:**
+   `install(app)` configures route conversion only for that `FastAPI` / `APIRouter` instance (with no global monkey-patching and without mutating shared child routers), preserves `response_model` validation, response filtering, dependencies, headers, status codes, and custom `APIRoute` classes, and preserves native FastAPI `include_router()` behavior (in FastAPI `0.100.x`, child router routes are snapshotted when `include_router()` is called; register routes on child routers before calling `include_router()` for cross-version compatibility).
 2. **Returning `FrameSafeResponse(...)` directly skips `response_model`:**
    When a path operation returns a `Response` instance directly (`FrameSafeResponse(...)`), FastAPI treats it as a pre-built response and skips `response_model` validation and response filtering.
 3. **Why `default_response_class=FrameSafeResponse` alone is not enough:**
