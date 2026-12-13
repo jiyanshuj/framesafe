@@ -5,7 +5,7 @@ All notable changes to FrameSafe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-13
 
 ### Added
 
@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable `SerializationPolicy` controls: `js_safe_integers` (`"allow"`, `"error"`, `"stringify"`), `max_objects` (`1_000_000`), and `max_output_bytes`.
 - New exception classes: `UnsafeIntegerError`, `ExtendedPrecisionFloatError`, `MaxObjectsExceededError`, and `MaxOutputSizeExceededError`.
 - Hypothesis property-based tests, runtime PyArrow CI compatibility tests, minimum-dependency CI job, and [docs/architecture-proposal.md](docs/architecture-proposal.md).
+
+### Changed (Behavioral & Compatibility Notes)
+
+- `dumps()` now validates formatting arguments (`indent`, `sort_keys`, `ensure_ascii`, `separators`, `allow_nan=False`) and rejects `cls`, `default`, `skipkeys`, `check_circular`, `allow_nan=True`, and invalid `separators`/`indent` values with `ValueError` instead of forwarding arbitrary kwargs.
+- `SerializationPolicy` now enforces a default `max_objects=1_000_000` limit (`max_objects=None` restores unbounded object traversal).
+- `datetime_mode="epoch_ms"` now uses consistent integer floor millisecond rounding for Python `datetime.datetime` matching `pd.Timestamp` (previously `datetime` used `round()`).
 
 ### Fixed
 
