@@ -89,3 +89,33 @@ jobs:
       - name: Verify core serialization and diagnostics work without FastAPI
         run: |
           python -c "import pandas as pd, numpy as np, framesafe; df = pd.DataFrame({'a': [1, np.nan]}); print(framesafe.dumps(df)); print(framesafe.inspect(df).is_serializable)"
+
+  cross-platform-smoke:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" build twine
+
+      - name: Run pytest smoke suite
+        run: pytest -v
+
+      - name: Build and verify wheel and sdist
+        run: |
+          python -m build --outdir dist_check
+          python -m twine check dist_check/*
+          pip install --force-reinstall --no-deps dist_check/*.whl
+          python -c "import pandas as pd, numpy as np, framesafe; df = pd.DataFrame({'a': np.array([0.1], dtype=np.float32)}); assert framesafe.dumps(df) == '[{\"a\": 0.1}]'"
+          framesafe check --help

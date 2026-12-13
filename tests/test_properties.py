@@ -134,10 +134,27 @@ def test_inspect_and_serialize_engine_never_disagree(
 
 @st.composite
 def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
-    n_rows = draw(st.integers(min_value=0, max_value=12))
+    n_rows = draw(st.integers(min_value=0, max_value=5))
     ints = draw(
         st.lists(
             st.integers(min_value=-(2**60), max_value=2**60),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    uints64 = draw(
+        st.lists(
+            st.integers(min_value=0, max_value=2**64 - 1),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    nullable_uints64 = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.integers(min_value=0, max_value=2**63 + 50),
+            ),
             min_size=n_rows,
             max_size=n_rows,
         )
@@ -155,6 +172,33 @@ def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
     floats64 = draw(
         st.lists(
             st.floats(allow_nan=True, allow_infinity=True, width=64),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    nullable_floats32 = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.floats(allow_nan=True, allow_infinity=True, width=32),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    nullable_floats64 = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.floats(allow_nan=True, allow_infinity=True, width=64),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    floats16 = draw(
+        st.lists(
+            st.floats(allow_nan=True, allow_infinity=True, width=16),
             min_size=n_rows,
             max_size=n_rows,
         )
@@ -202,17 +246,58 @@ def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
             max_size=n_rows,
         )
     )
+    naive_dts = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.datetimes(
+                    min_value=datetime.datetime(2000, 1, 1),
+                    max_value=datetime.datetime(2050, 1, 1),
+                ),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    tds = draw(
+        st.lists(
+            st.one_of(
+                st.none(),
+                st.timedeltas(
+                    min_value=datetime.timedelta(seconds=-1000),
+                    max_value=datetime.timedelta(days=30),
+                ),
+            ),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
+    obj_strs = draw(
+        st.lists(
+            st.one_of(st.none(), st.text(max_size=6)),
+            min_size=n_rows,
+            max_size=n_rows,
+        )
+    )
     return pd.DataFrame(
         {
             "i64": np.array(ints, dtype=np.int64),
+            "u64": np.array(uints64, dtype=np.uint64),
             "ni": pd.array(nullable_ints, dtype="Int64"),
+            "nu64": pd.array(nullable_uints64, dtype="UInt64"),
             "f64": np.array(floats64, dtype=np.float64),
+            "nf64": pd.array(nullable_floats64, dtype="Float64"),
             "f32": np.array(floats32, dtype=np.float32),
+            "nf32": pd.array(nullable_floats32, dtype="Float32"),
+            "f16": np.array(floats16, dtype=np.float16),
             "b": np.array(bools, dtype=bool),
             "nb": pd.array(nullable_bools, dtype="boolean"),
             "s": pd.array(strs, dtype="string"),
+            "os": pd.Series(obj_strs, dtype=object),
             "c": pd.Categorical(cats, categories=["a", "b", "c"]),
             "dt": pd.to_datetime(dts, utc=True),
+            "ndt": pd.to_datetime(naive_dts),
+            "td": pd.to_timedelta(tds),
         }
     )
 
@@ -225,9 +310,11 @@ def _random_dataframes(draw: st.DrawFn) -> pd.DataFrame:
     st.sampled_from(["allow", "error", "stringify"]),
     st.sampled_from(["shortest", "widen"]),
     st.sampled_from(["include", "drop", "error"]),
-    st.booleans(),
+    st.sampled_from(["range", "named", "datetime", "multi_named", "multi_unnamed"]),
+    st.sampled_from([False, True]),
+    st.sampled_from(["join", "nest"]),
 )
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=25, deadline=None)
 def test_vectorized_fast_path_matches_slow_path_on_random_frames(
     df: pd.DataFrame,
     inf_mode: str,
@@ -236,11 +323,31 @@ def test_vectorized_fast_path_matches_slow_path_on_random_frames(
     js_safe_integers: str,
     float32_mode: str,
     index_mode: str,
-    with_custom_index: bool,
+    index_kind: str,
+    use_multiindex_cols: bool,
+    multiindex_mode: str,
 ) -> None:
-    if with_custom_index and len(df) > 0:
+    if len(df) > 0 and index_kind != "range":
         df = df.copy()
-        df.index = pd.Index([f"r{i}" for i in range(len(df))], name="row_key")
+        if index_kind == "named":
+            df.index = pd.Index([f"r{i}" for i in range(len(df))], name="row_key")
+        elif index_kind == "datetime":
+            df.index = pd.date_range("2026-01-01", periods=len(df), freq="h", tz="UTC")
+            df.index.name = "ts_idx"
+        elif index_kind == "multi_named":
+            df.index = pd.MultiIndex.from_tuples(
+                [(f"g{i % 2}", i) for i in range(len(df))],
+                names=["grp", "step"],
+            )
+        else:
+            df.index = pd.MultiIndex.from_tuples(
+                [(f"g{i % 2}", i) for i in range(len(df))]
+            )
+
+    if use_multiindex_cols:
+        df = df.copy()
+        df.columns = pd.MultiIndex.from_tuples([("grp", str(c)) for c in df.columns])
+
     policy = SerializationPolicy(
         inf_mode=inf_mode,  # type: ignore[arg-type]
         nan_mode=nan_mode,  # type: ignore[arg-type]
@@ -248,6 +355,7 @@ def test_vectorized_fast_path_matches_slow_path_on_random_frames(
         js_safe_integers=js_safe_integers,  # type: ignore[arg-type]
         float32_mode=float32_mode,  # type: ignore[arg-type]
         index=index_mode,  # type: ignore[arg-type]
+        multiindex_mode=multiindex_mode,  # type: ignore[arg-type]
     )
 
     # Compare inspect() (fast vs slow)
