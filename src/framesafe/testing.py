@@ -15,6 +15,7 @@ def assert_json_safe(
     policy: SerializationPolicy | None = None,
     *,
     strict_warnings: bool = False,
+    max_issues: int = 100,
     include_values: bool = False,
 ) -> DiagnosticReport:
     """Assert that ``obj`` is strictly JSON-serializable under ``policy``.
@@ -25,8 +26,11 @@ def assert_json_safe(
     Args:
         obj: DataFrame, NumPy object, or nested payload to check.
         policy: Optional :class:`SerializationPolicy` to enforce.
-        strict_warnings: If ``True``, warning-severity issues also fail.
-        include_values: Opt in to showing redacted value previews in failures.
+        strict_warnings: If ``True``, warning-severity issues (including
+            truncated warnings past ``max_issues``) also fail.
+        max_issues: Maximum diagnostic issue buckets to retain on the report.
+        include_values: Opt in to including truncated ``repr()`` value previews
+            in failures (not redacted).
 
     Returns:
         The :class:`DiagnosticReport` when the payload passes checks.
@@ -37,9 +41,14 @@ def assert_json_safe(
             exceeded.
     """
     resolved = policy if policy is not None else SerializationPolicy()
-    report = inspect(obj, policy=resolved, include_values=include_values)
+    report = inspect(
+        obj,
+        policy=resolved,
+        max_issues=max_issues,
+        include_values=include_values,
+    )
 
-    failing_warnings = report.warnings if strict_warnings else ()
+    failing_warnings = strict_warnings and report.has_warnings
     if not report.is_serializable or failing_warnings:
         header = "Payload is not JSON-safe according to FrameSafe Doctor:"
         if report.is_serializable and failing_warnings:

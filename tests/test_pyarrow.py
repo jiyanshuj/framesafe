@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -10,6 +11,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 
 from framesafe import dumps, inspect, serialize  # noqa: E402
+from framesafe.cli import main  # noqa: E402
 
 
 def test_pyarrow_backed_dataframe_columns() -> None:
@@ -43,3 +45,17 @@ def test_pyarrow_backed_dataframe_columns() -> None:
     missing_issues = [issue for issue in report.issues if issue.code == "FS002"]
     assert sum(issue.count for issue in missing_issues) == 3
     assert {issue.column for issue in missing_issues} == {"id", "label", "ts"}
+
+
+def test_pyarrow_real_parquet_cli_check(tmp_path: Path) -> None:
+    pq_path = tmp_path / "payload.parquet"
+    df = pd.DataFrame(
+        {
+            "id": [1, 2],
+            "score": pd.Series([0.5, float("inf")], dtype="float64"),
+        }
+    )
+    df.to_parquet(pq_path, index=False)
+
+    assert main(["check", str(pq_path)]) == 0
+    assert main(["check", str(pq_path), "--policy", "inf_mode=error"]) == 1

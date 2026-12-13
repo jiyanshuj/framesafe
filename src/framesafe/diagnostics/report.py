@@ -90,20 +90,25 @@ class DiagnosticReport:
     converted_types: dict[str, int] = field(default_factory=dict)
     truncated: bool = False
     _has_errors: bool | None = field(default=None, repr=False)
+    _has_warnings: bool | None = field(default=None, repr=False)
+    _total_error_count: int | None = field(default=None, repr=False)
+    _total_warning_count: int | None = field(default=None, repr=False)
+    _total_info_count: int | None = field(default=None, repr=False)
+    _total_affected_count: int | None = field(default=None, repr=False)
 
     @property
     def errors(self) -> tuple[DiagnosticIssue, ...]:
-        """Return all error-severity issues."""
+        """Return retained error-severity issues."""
         return tuple(i for i in self.issues if i.severity == "error")
 
     @property
     def warnings(self) -> tuple[DiagnosticIssue, ...]:
-        """Return all warning-severity issues."""
+        """Return retained warning-severity issues."""
         return tuple(i for i in self.issues if i.severity == "warning")
 
     @property
     def infos(self) -> tuple[DiagnosticIssue, ...]:
-        """Return all info-severity issues."""
+        """Return retained info-severity issues."""
         return tuple(i for i in self.issues if i.severity == "info")
 
     @property
@@ -113,13 +118,65 @@ class DiagnosticReport:
             return not self._has_errors
         return not any(i.severity == "error" for i in self.issues)
 
+    @property
+    def has_warnings(self) -> bool:
+        """True when any warning-severity issue was detected (even if truncated)."""
+        if self._has_warnings is not None:
+            return self._has_warnings
+        return any(i.severity == "warning" for i in self.issues)
+
+    @property
+    def retained_issue_count(self) -> int:
+        """Number of aggregated issue buckets retained in ``issues``."""
+        return len(self.issues)
+
+    @property
+    def total_error_count(self) -> int:
+        """Total distinct error issue buckets detected (retained + truncated)."""
+        if self._total_error_count is not None:
+            return self._total_error_count
+        return len(self.errors)
+
+    @property
+    def total_warning_count(self) -> int:
+        """Total distinct warning issue buckets detected (retained + truncated)."""
+        if self._total_warning_count is not None:
+            return self._total_warning_count
+        return len(self.warnings)
+
+    @property
+    def total_info_count(self) -> int:
+        """Total distinct info issue buckets detected (retained + truncated)."""
+        if self._total_info_count is not None:
+            return self._total_info_count
+        return len(self.infos)
+
+    @property
+    def total_detected_issues(self) -> int:
+        """Total distinct issue buckets detected before truncation."""
+        return self.total_error_count + self.total_warning_count + self.total_info_count
+
+    @property
+    def total_affected_count(self) -> int:
+        """Total affected occurrences across all detected issues."""
+        if self._total_affected_count is not None:
+            return self._total_affected_count
+        return sum(issue.count for issue in self.issues)
+
     def to_dict(self) -> dict[str, Any]:
         """Convert the full report into a JSON-compatible dictionary."""
         return {
             "is_serializable": self.is_serializable,
+            "has_warnings": self.has_warnings,
             "error_count": len(self.errors),
             "warning_count": len(self.warnings),
             "info_count": len(self.infos),
+            "retained_issue_count": self.retained_issue_count,
+            "total_error_count": self.total_error_count,
+            "total_warning_count": self.total_warning_count,
+            "total_info_count": self.total_info_count,
+            "total_detected_issues": self.total_detected_issues,
+            "total_affected_count": self.total_affected_count,
             "truncated": self.truncated,
             "dtypes": dict(self.dtypes),
             "converted_types": dict(self.converted_types),
@@ -143,8 +200,15 @@ class DiagnosticReport:
             "",
             f"- **Status:** {status}",
             (
-                f"- **Summary:** {len(self.errors)} errors, "
-                f"{len(self.warnings)} warnings, {len(self.infos)} info"
+                f"- **Retained issues ({self.retained_issue_count}):** "
+                f"{len(self.errors)} errors, {len(self.warnings)} warnings, "
+                f"{len(self.infos)} info"
+            ),
+            (
+                f"- **Total detected issues ({self.total_detected_issues}):** "
+                f"{self.total_error_count} errors, "
+                f"{self.total_warning_count} warnings, "
+                f"{self.total_info_count} info ({self.total_affected_count} affected)"
             ),
         ]
         if self.truncated:
@@ -212,7 +276,12 @@ class DiagnosticReport:
                 lines.append(f"  {issue.message}")
                 lines.append(f"  Suggestion: {issue.suggestion}")
         if self.truncated:
-            lines.append("  (Additional issues truncated by max_issues limit.)")
+            lines.append(
+                f"  (Retained {self.retained_issue_count} of "
+                f"{self.total_detected_issues} detected issues; truncated by "
+                f"max_issues. Total detected: errors={self.total_error_count}, "
+                f"warnings={self.total_warning_count}, info={self.total_info_count}.)"
+            )
         lines.append(
             f"Summary: {len(self.errors)} errors, {len(self.warnings)} warnings, "
             f"{len(self.infos)} info | serializable={self.is_serializable}"
@@ -266,8 +335,14 @@ class DiagnosticCollector:
         self.max_issues = max_issues
         self.include_values = include_values
         self._buckets: dict[tuple[str, str | None, str], _IssueBucket] = {}
+        self._truncated_keys: set[tuple[str, str | None, str]] = set()
         self.truncated = False
         self.has_errors = False
+        self.has_warnings = False
+        self.total_error_count = 0
+        self.total_warning_count = 0
+        self.total_info_count = 0
+        self.total_affected_count = 0
         self.dtypes: dict[str, int] = {}
         self.converted_types: dict[str, int] = {}
 
@@ -311,6 +386,10 @@ class DiagnosticCollector:
     ) -> None:
         if severity == "error":
             self.has_errors = True
+        elif severity == "warning":
+            self.has_warnings = True
+        self.total_affected_count += count
+
         agg_scope = (
             group_key
             if group_key is not None
@@ -321,7 +400,21 @@ class DiagnosticCollector:
         if bucket is None:
             if len(self._buckets) >= self.max_issues:
                 self.truncated = True
+                if bucket_key not in self._truncated_keys:
+                    self._truncated_keys.add(bucket_key)
+                    if severity == "error":
+                        self.total_error_count += 1
+                    elif severity == "warning":
+                        self.total_warning_count += 1
+                    else:
+                        self.total_info_count += 1
                 return
+            if severity == "error":
+                self.total_error_count += 1
+            elif severity == "warning":
+                self.total_warning_count += 1
+            else:
+                self.total_info_count += 1
             bucket = _IssueBucket(
                 code=code,
                 severity=severity,
@@ -387,4 +480,9 @@ class DiagnosticCollector:
             converted_types=dict(self.converted_types),
             truncated=self.truncated,
             _has_errors=self.has_errors,
+            _has_warnings=self.has_warnings,
+            _total_error_count=self.total_error_count,
+            _total_warning_count=self.total_warning_count,
+            _total_info_count=self.total_info_count,
+            _total_affected_count=self.total_affected_count,
         )

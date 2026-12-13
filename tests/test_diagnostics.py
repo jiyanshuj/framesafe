@@ -231,3 +231,45 @@ def test_report_to_json_and_to_markdown() -> None:
     clean_report = inspect({"ok": [1, 2, 3]})
     assert "**Status:** Serializable" in clean_report.to_markdown()
     assert "No issues detected." in clean_report.to_markdown()
+
+
+def test_retained_vs_total_issue_counts_and_truncated_warnings() -> None:
+    payload = {
+        "ts": pd.Timestamp("2026-01-01T00:00:00Z"),  # FS006 info (retained #1)
+        "nan_val": float("nan"),  # FS002 warning (truncated!)
+        "inf_val": float("inf"),  # FS005 warning (truncated!)
+        "bad_1": 1 + 2j,  # FS001 error (truncated!)
+        "bad_2": 3 + 4j,  # FS001 error (truncated!)
+    }
+    report = inspect(payload, max_issues=1)
+    assert report.truncated is True
+    assert report.is_serializable is False
+    assert report.has_warnings is True
+    assert report.retained_issue_count == 1
+    assert len(report.infos) == 1
+    assert len(report.warnings) == 0
+    assert len(report.errors) == 0
+    assert report.total_info_count == 1
+    assert report.total_warning_count == 2
+    assert report.total_error_count == 2
+    assert report.total_detected_issues == 5
+    assert report.total_affected_count == 5
+
+    rendered = report.format()
+    assert "Retained 1 of 5 detected issues" in rendered
+    assert "Total detected: errors=2, warnings=2, info=1" in rendered
+
+    md = report.to_markdown()
+    assert "Retained issues (1):" in md
+    assert (
+        "**Total detected issues (5):** 2 errors, 2 warnings, 1 info (5 affected)" in md
+    )
+
+    parsed = json.loads(report.to_json())
+    assert parsed["retained_issue_count"] == 1
+    assert parsed["total_detected_issues"] == 5
+    assert parsed["total_error_count"] == 2
+    assert parsed["total_warning_count"] == 2
+    assert parsed["has_warnings"] is True
+    assert parsed["error_count"] == 0
+    assert parsed["warning_count"] == 0
