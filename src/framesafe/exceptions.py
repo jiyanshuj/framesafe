@@ -50,9 +50,9 @@ class KeyCollisionError(FrameSafeError, ValueError):
         self.json_key = json_key
         self.path = path
         super().__init__(
-            f"Key collision for JSON key {json_key!r} at {path}. "
-            "Duplicate DataFrame column names or keys that serialize to the same "
-            "JSON key are rejected to prevent silent data loss."
+            f"Key collision for key {json_key!r} at {path}. "
+            "Duplicate DataFrame column names or keys that collide under Python "
+            "or JSON equality are rejected to prevent silent data loss."
         )
 
 
@@ -63,3 +63,46 @@ class MaxDepthExceededError(FrameSafeError, ValueError):
         self.max_depth = max_depth
         self.path = path
         super().__init__(f"Maximum nesting depth ({max_depth}) exceeded at {path}.")
+
+
+class MaxObjectsExceededError(FrameSafeError, ValueError):
+    """Raised when the total visited object count exceeds max_objects."""
+
+    def __init__(self, max_objects: int, path: str = "$") -> None:
+        self.max_objects = max_objects
+        self.path = path
+        super().__init__(f"Maximum object count ({max_objects}) exceeded at {path}.")
+
+
+class MaxOutputSizeExceededError(FrameSafeError, ValueError):
+    """Raised when serialized JSON output exceeds max_output_bytes."""
+
+    def __init__(self, actual_bytes: int, max_output_bytes: int) -> None:
+        self.actual_bytes = actual_bytes
+        self.max_output_bytes = max_output_bytes
+        super().__init__(
+            f"Serialized JSON output size ({actual_bytes} bytes) exceeds "
+            f"max_output_bytes ({max_output_bytes} bytes)."
+        )
+
+
+class UnsafeIntegerError(FrameSafeError, ValueError):
+    """Raised when an integer exceeds JavaScript's safe integer range."""
+
+    def __init__(self, path: str = "$") -> None:
+        self.path = path
+        super().__init__(
+            f"Integer outside JavaScript safe range [-(2**53-1), 2**53-1] "
+            f"encountered at {path} with js_safe_integers='error'."
+        )
+
+
+class ExtendedPrecisionFloatError(FrameSafeError, ValueError):
+    """Raised when an extended-precision NumPy float loses precision or overflows."""
+
+    def __init__(self, path: str = "$") -> None:
+        self.path = path
+        super().__init__(
+            f"Extended-precision NumPy float at {path} cannot be represented in "
+            "IEEE-754 float64 without precision loss or overflow."
+        )

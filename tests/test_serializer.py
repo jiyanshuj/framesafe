@@ -9,10 +9,14 @@ import pandas as pd
 import pytest
 
 from framesafe import (
+    JS_MAX_SAFE_INTEGER,
     FrameSafeError,
     KeyCollisionError,
     MaxDepthExceededError,
+    MaxObjectsExceededError,
+    MaxOutputSizeExceededError,
     SerializationPolicy,
+    UnsafeIntegerError,
     UnsupportedTypeError,
     dumps,
     serialize,
@@ -82,8 +86,17 @@ def test_dataframe_non_string_and_duplicate_columns() -> None:
         serialize(df_empty_dup)
 
     df_json_dup = pd.DataFrame([[1, 2]], columns=[1, "1"])
-    with pytest.raises(KeyCollisionError, match=r"JSON key '1'"):
+    with pytest.raises(KeyCollisionError, match=r"JSON key '1'|key '1'"):
         serialize(df_json_dup)
+
+
+@pytest.mark.parametrize("cols", [[1, True], [0, False], [1.0, True]])
+def test_dataframe_python_equivalent_columns_raise_key_collision(
+    cols: list[object],
+) -> None:
+    df = pd.DataFrame([[10, 20]], columns=cols)
+    with pytest.raises(KeyCollisionError, match=r"columns\[1\]"):
+        serialize(df)
 
 
 def test_dataframe_multiindex() -> None:
@@ -105,6 +118,7 @@ def test_dataframe_multiindex() -> None:
         {True: "bool", "true": "str"},
         {None: "none", "null": "str"},
         {float("inf"): "inf", "null": "str"},
+        {pd.Timestamp("2026-01-01"): "ts", "2026-01-01T00:00:00": "s"},
     ],
 )
 def test_dict_key_collisions_raise_key_collision_error(
@@ -206,6 +220,52 @@ def test_dumps_rejects_allow_nan_true_and_forwards_kwargs() -> None:
     assert (
         dumps({"a": 1}, allow_nan=False, indent=2, sort_keys=True) == '{\n  "a": 1\n}'
     )
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"cls": json.JSONEncoder},
+        {"default": str},
+        {"skipkeys": True},
+        {"check_circular": False},
+        {"separators": ("", "")},
+        {"separators": (",", "NaN:")},
+        {"indent": "invalid"},
+    ],
+)
+def test_dumps_blocks_strict_json_bypasses(bad_kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        dumps({"a": 1, "b": 2}, **bad_kwargs)
+
+
+def test_dumps_rejects_unknown_kwargs() -> None:
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        dumps({"a": 1}, unknown_flag=True)
+
+
+def test_js_safe_integer_modes_and_resource_limits() -> None:
+    unsafe = JS_MAX_SAFE_INTEGER + 2
+    payload = {"id": np.int64(unsafe), "arr": np.array([1, unsafe], dtype=np.int64)}
+
+    assert serialize(payload, js_safe_integers="allow") == {
+        "id": unsafe,
+        "arr": [1, unsafe],
+    }
+    assert serialize(payload, js_safe_integers="stringify") == {
+        "id": str(unsafe),
+        "arr": [1, str(unsafe)],
+    }
+    with pytest.raises(UnsafeIntegerError, match=r"\$\['id'\]"):
+        serialize(payload, js_safe_integers="error")
+
+    with pytest.raises(MaxObjectsExceededError, match=r"Maximum object count \(3\)"):
+        serialize([1, 2, 3, 4], max_objects=3)
+
+    with pytest.raises(
+        MaxOutputSizeExceededError, match=r"max_output_bytes \(5 bytes\)"
+    ):
+        dumps({"hello": "world"}, max_output_bytes=5)
 
 
 @pytest.mark.parametrize(

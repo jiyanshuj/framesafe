@@ -8,10 +8,21 @@ from typing import Literal
 InfinityMode = Literal["null", "error", "string"]
 MissingMode = Literal["null", "error"]
 DatetimeMode = Literal["iso", "epoch_ms"]
+JsIntegerMode = Literal["allow", "error", "stringify"]
+
+JS_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
 _VALID_INF_MODES = frozenset({"null", "error", "string"})
 _VALID_NAN_MODES = frozenset({"null", "error"})
 _VALID_DATETIME_MODES = frozenset({"iso", "epoch_ms"})
+_VALID_JS_INT_MODES = frozenset({"allow", "error", "stringify"})
+
+
+def _validate_positive_int(value: int | None, name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"Invalid {name} {value!r}. Expected an integer >= 1.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,14 +36,23 @@ class SerializationPolicy:
             ``"error"``).
         datetime_mode: How to serialize datetimes and timestamps (``"iso"`` for
             ISO 8601 strings or ``"epoch_ms"`` for integer Unix milliseconds).
+        js_safe_integers: How to handle integers outside ``[-2**53+1, 2**53-1]``
+            (``"allow"``, ``"error"``, or ``"stringify"``).
         max_depth: Maximum container nesting depth allowed before raising
             ``MaxDepthExceededError`` (default ``128``).
+        max_objects: Optional maximum number of visited values/cells before
+            raising ``MaxObjectsExceededError`` (default ``1_000_000``).
+        max_output_bytes: Optional maximum UTF-8 JSON byte length enforced in
+            ``dumps()`` before raising ``MaxOutputSizeExceededError``.
     """
 
     inf_mode: InfinityMode = "null"
     nan_mode: MissingMode = "null"
     datetime_mode: DatetimeMode = "iso"
+    js_safe_integers: JsIntegerMode = "allow"
     max_depth: int = 128
+    max_objects: int | None = 1_000_000
+    max_output_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.inf_mode not in _VALID_INF_MODES:
@@ -49,14 +69,14 @@ class SerializationPolicy:
                 f"Invalid datetime_mode {self.datetime_mode!r}. "
                 "Expected 'iso' or 'epoch_ms'."
             )
-        if (
-            isinstance(self.max_depth, bool)
-            or not isinstance(self.max_depth, int)
-            or self.max_depth < 1
-        ):
+        if self.js_safe_integers not in _VALID_JS_INT_MODES:
             raise ValueError(
-                f"Invalid max_depth {self.max_depth!r}. Expected an integer >= 1."
+                f"Invalid js_safe_integers {self.js_safe_integers!r}. "
+                "Expected 'allow', 'error', or 'stringify'."
             )
+        _validate_positive_int(self.max_depth, "max_depth")
+        _validate_positive_int(self.max_objects, "max_objects")
+        _validate_positive_int(self.max_output_bytes, "max_output_bytes")
 
 
 DEFAULT_POLICY = SerializationPolicy()

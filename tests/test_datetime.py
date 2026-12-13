@@ -61,3 +61,16 @@ def test_epoch_ms_datetime_mode() -> None:
         "far_future_s": 10413792000000,
         "tz_kolkata": 1780295400000,
     }
+
+
+def test_python_datetime_and_pandas_timestamp_epoch_ms_consistency() -> None:
+    for iso in (
+        "2026-01-01T00:00:00.000900+00:00",
+        "1969-12-31T23:59:59.000900+00:00",
+        "1969-12-31T23:59:59.500900+00:00",
+    ):
+        dt = datetime.datetime.fromisoformat(iso)
+        ts = pd.Timestamp(iso)
+        assert serialize(dt, datetime_mode="epoch_ms") == serialize(
+            ts, datetime_mode="epoch_ms"
+        )
