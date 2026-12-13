@@ -5,6 +5,16 @@ All notable changes to FrameSafe will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Added
+
+- `float32_mode` policy option (`"shortest"` default, or `"widen"`) converting `np.float32`/`np.float16` scalars, arrays, and DataFrame/Series columns using shortest round-trip decimal representation, plus Doctor code `FS011` flagging widened `float32`/`float16` values when `float32_mode="widen"`.
+
+### Changed
+
+- `np.float32` and `np.float16` now default to `float32_mode="shortest"` (e.g., `np.float32(0.1)` serializes as `0.1` instead of `0.10000000149011612`); pass `float32_mode="widen"` for the previous behavior.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

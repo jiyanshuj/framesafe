@@ -168,3 +168,16 @@ def test_inspect_numpy_ndarray_unsafe_js_int_and_policy_parity() -> None:
     assert res.data == {"arr": [1, str(JS_MAX_SAFE_INTEGER + 1)], "x": "Infinity"}
     assert res.report.transformations.integers_stringified_for_js == 1
     assert res.report.transformations.inf_to_string == 1
+
+
+def test_inspect_flags_float32_widening_with_fs011() -> None:
+    df = pd.DataFrame({"p": pd.Series([0.1, 0.2], dtype="float32")})
+    short_report = inspect(df)
+    assert not any(i.code == "FS011" for i in short_report.issues)
+
+    widen_report = inspect(df, float32_mode="widen")
+    fs011 = [i for i in widen_report.issues if i.code == "FS011"]
+    assert len(fs011) == 1
+    assert fs011[0].severity == "warning"
+    assert fs011[0].column == "p"
+    assert fs011[0].count == 2

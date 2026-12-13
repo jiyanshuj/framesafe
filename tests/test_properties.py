@@ -43,6 +43,15 @@ _NESTED_VALUES = st.recursive(
 )
 
 
+@given(st.floats(allow_nan=False, allow_infinity=False, width=32))
+@settings(max_examples=100, deadline=None)
+def test_float32_shortest_round_trips_exactly(val: float) -> None:
+    f32 = np.float32(val)
+    encoded = dumps(f32)
+    decoded = np.float32(json.loads(encoded))
+    assert decoded == f32
+
+
 @given(_NESTED_VALUES)
 @settings(max_examples=75, deadline=None)
 def test_dumps_always_produces_strict_rfc_json(payload: object) -> None:

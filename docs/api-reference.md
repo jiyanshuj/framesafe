@@ -30,6 +30,7 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 - `nan_mode`: `"null"` (default) or `"error"`.
 - `datetime_mode`: `"iso"` (default) or `"epoch_ms"` (`datetime.time` and timedelta types always use ISO 8601).
 - `js_safe_integers`: `"allow"` (default), `"error"`, or `"stringify"` for integers outside `[-9007199254740991, 9007199254740991]`.
+- `float32_mode`: `"shortest"` (default) for shortest round-trip decimal representation or `"widen"` for direct `float64` widening.
 - `max_depth`: Maximum container nesting depth (default `128`).
 - `max_objects`: Maximum visited objects/cells (`1_000_000` by default, or `None`).
 - `max_output_bytes`: Optional UTF-8 byte cap enforced by `dumps()` (default `None`).
@@ -50,6 +51,7 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 | `FS008` | `error` | Circular reference detected |
 | `FS009` | `error` | Resource limit exceeded (`max_depth` / `max_objects`) |
 | `FS010` | `error` | Extended-precision NumPy float precision loss or overflow |
+| `FS011` | `warning` | `float32`/`float16` widened to `float64` (`float32_mode="widen"`) |
 
 ---
 

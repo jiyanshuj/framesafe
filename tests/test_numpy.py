@@ -13,6 +13,7 @@ from framesafe import (
     MaxDepthExceededError,
     NonFiniteValueError,
     UnsupportedTypeError,
+    dumps,
     serialize,
 )
 
@@ -133,3 +134,33 @@ def test_extended_precision_float_guard(monkeypatch: pytest.MonkeyPatch) -> None
 
     with pytest.raises(ExtendedPrecisionFloatError, match=r"\$\['y'\]"):
         serialize({"y": _OverflowLongDouble(1.0)})
+
+
+def test_float32_and_float16_shortest_round_trip_and_widen_mode() -> None:
+    arr32 = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    assert dumps({"p": arr32}) == '{"p": [0.1, 0.2, 0.3]}'
+
+    # Widening mode preserves old float64-widened behavior
+    widened = serialize({"p": arr32}, float32_mode="widen")
+    assert widened["p"][0] == float(np.float32(0.1))
+    assert widened["p"][0] != 0.1
+
+    # Scalar, 2D array, DataFrame float32/float16/Float32, and Series round-trip
+    df = pd.DataFrame(
+        {
+            "f32": pd.Series([0.1, 0.2, np.nan], dtype="float32"),
+            "f16": pd.Series([0.1, 0.3, np.nan], dtype="float16"),
+            "ea32": pd.Series([0.1, pd.NA, 0.3], dtype="Float32"),
+        }
+    )
+    df_records = serialize(df)
+    assert df_records[0] == {"f32": 0.1, "f16": 0.1, "ea32": 0.1}
+    assert df_records[1] == {"f32": 0.2, "f16": 0.3, "ea32": None}
+    assert df_records[2]["f32"] is None and df_records[2]["f16"] is None
+    assert np.float32(df_records[2]["ea32"]) == np.float32(0.3)
+
+    s = pd.Series([0.1, 0.2], dtype="float32")
+    assert serialize(s) == [0.1, 0.2]
+
+    with pytest.raises(ValueError, match="Invalid float32_mode"):
+        serialize(1.0, float32_mode="invalid")  # type: ignore[arg-type]

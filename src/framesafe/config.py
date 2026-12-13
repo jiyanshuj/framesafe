@@ -9,6 +9,7 @@ InfinityMode = Literal["null", "error", "string"]
 MissingMode = Literal["null", "error"]
 DatetimeMode = Literal["iso", "epoch_ms"]
 JsIntegerMode = Literal["allow", "error", "stringify"]
+Float32Mode = Literal["shortest", "widen"]
 
 JS_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
@@ -16,6 +17,7 @@ _VALID_INF_MODES = frozenset({"null", "error", "string"})
 _VALID_NAN_MODES = frozenset({"null", "error"})
 _VALID_DATETIME_MODES = frozenset({"iso", "epoch_ms"})
 _VALID_JS_INT_MODES = frozenset({"allow", "error", "stringify"})
+_VALID_FLOAT32_MODES = frozenset({"shortest", "widen"})
 
 
 def _validate_positive_int(value: int | None, name: str) -> None:
@@ -38,6 +40,9 @@ class SerializationPolicy:
             ISO 8601 strings or ``"epoch_ms"`` for integer Unix milliseconds).
         js_safe_integers: How to handle integers outside ``[-2**53+1, 2**53-1]``
             (``"allow"``, ``"error"``, or ``"stringify"``).
+        float32_mode: How to convert ``float32`` / ``float16`` values
+            (``"shortest"`` for shortest round-trip decimal or ``"widen"`` for
+            direct ``float64`` widening).
         max_depth: Maximum container nesting depth allowed before raising
             ``MaxDepthExceededError`` (default ``128``).
         max_objects: Optional maximum number of visited values/cells before
@@ -50,6 +55,7 @@ class SerializationPolicy:
     nan_mode: MissingMode = "null"
     datetime_mode: DatetimeMode = "iso"
     js_safe_integers: JsIntegerMode = "allow"
+    float32_mode: Float32Mode = "shortest"
     max_depth: int = 128
     max_objects: int | None = 1_000_000
     max_output_bytes: int | None = None
@@ -73,6 +79,11 @@ class SerializationPolicy:
             raise ValueError(
                 f"Invalid js_safe_integers {self.js_safe_integers!r}. "
                 "Expected 'allow', 'error', or 'stringify'."
+            )
+        if self.float32_mode not in _VALID_FLOAT32_MODES:
+            raise ValueError(
+                f"Invalid float32_mode {self.float32_mode!r}. "
+                "Expected 'shortest' or 'widen'."
             )
         _validate_positive_int(self.max_depth, "max_depth")
         _validate_positive_int(self.max_objects, "max_objects")

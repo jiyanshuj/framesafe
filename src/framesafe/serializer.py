@@ -8,6 +8,7 @@ from typing import Any
 from .config import (
     DEFAULT_POLICY,
     DatetimeMode,
+    Float32Mode,
     InfinityMode,
     JsIntegerMode,
     MissingMode,
@@ -29,6 +30,7 @@ def _resolve_policy(
     nan_mode: MissingMode | None,
     datetime_mode: DatetimeMode | None,
     js_safe_integers: JsIntegerMode | None,
+    float32_mode: Float32Mode | None,
     max_depth: int | None,
     max_objects: int | None,
     max_output_bytes: int | None,
@@ -39,6 +41,7 @@ def _resolve_policy(
         and nan_mode is None
         and datetime_mode is None
         and js_safe_integers is None
+        and float32_mode is None
         and max_depth is None
         and max_objects is None
         and max_output_bytes is None
@@ -53,6 +56,7 @@ def _resolve_policy(
         js_safe_integers=(
             js_safe_integers if js_safe_integers is not None else base.js_safe_integers
         ),
+        float32_mode=(float32_mode if float32_mode is not None else base.float32_mode),
         max_depth=max_depth if max_depth is not None else base.max_depth,
         max_objects=max_objects if max_objects is not None else base.max_objects,
         max_output_bytes=(
@@ -115,6 +119,7 @@ def serialize(
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
+    float32_mode: Float32Mode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -125,6 +130,7 @@ def serialize(
         nan_mode,
         datetime_mode,
         js_safe_integers,
+        float32_mode,
         max_depth,
         max_objects,
         None,
@@ -140,6 +146,7 @@ def to_json_compatible(
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
+    float32_mode: Float32Mode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
 ) -> Any:
@@ -151,6 +158,7 @@ def to_json_compatible(
         nan_mode=nan_mode,
         datetime_mode=datetime_mode,
         js_safe_integers=js_safe_integers,
+        float32_mode=float32_mode,
         max_depth=max_depth,
         max_objects=max_objects,
     )
@@ -164,6 +172,7 @@ def inspect(
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
+    float32_mode: Float32Mode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -181,6 +190,7 @@ def inspect(
         nan_mode,
         datetime_mode,
         js_safe_integers,
+        float32_mode,
         max_depth,
         max_objects,
         None,
@@ -206,6 +216,7 @@ def serialize_with_report(
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
+    float32_mode: Float32Mode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_issues: int = 100,
@@ -221,6 +232,7 @@ def serialize_with_report(
         nan_mode,
         datetime_mode,
         js_safe_integers,
+        float32_mode,
         max_depth,
         max_objects,
         None,
@@ -246,6 +258,7 @@ def dumps(
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
     js_safe_integers: JsIntegerMode | None = None,
+    float32_mode: Float32Mode | None = None,
     max_depth: int | None = None,
     max_objects: int | None = None,
     max_output_bytes: int | None = None,
@@ -259,6 +272,7 @@ def dumps(
         nan_mode,
         datetime_mode,
         js_safe_integers,
+        float32_mode,
         max_depth,
         max_objects,
         max_output_bytes,

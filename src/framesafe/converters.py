@@ -381,6 +381,32 @@ def _convert_scalar_with_state(
             return _record_infinity(
                 float(value), state, path, column=column, row=row, dtype=dtype
             )
+        if isinstance(value, (np.float32, np.float16)):
+            if policy.float32_mode == "shortest":
+                return float(str(value))
+            if state.collector is not None:
+                state.collector.add_issue(
+                    code="FS011",
+                    severity="warning",
+                    title="Narrow float widened",
+                    message=(
+                        f"{type(value).__name__} values widened to float64 "
+                        "representation."
+                    ),
+                    path=path,
+                    suggestion=(
+                        "Use float32_mode='shortest' (default) to emit shortest "
+                        "round-trip decimals."
+                    ),
+                    column=column,
+                    row=row,
+                    dtype=dtype or type(value).__name__,
+                    raw_value=value,
+                    has_raw_value=True,
+                    group_key=column if column is not None else _container_group(path),
+                )
+            return float(value)
+
         py_float = float(value)
         if _is_extended_precision_dtype(type(value)) and (
             not math.isfinite(py_float) or type(value)(py_float) != value
@@ -620,6 +646,7 @@ def _convert_ndarray_inner(
 
     if (
         kind == "f"
+        and arr.dtype not in (np.float32, np.float16)
         and not _is_extended_precision_dtype(arr.dtype)
         and not np.isnan(arr).any()
         and not np.isinf(arr).any()
@@ -632,6 +659,19 @@ def _convert_ndarray_inner(
         for idx, item in enumerate(arr)
     ]
     return items if state.build_output else None
+
+
+def _extract_sequence_values(obj: pd.Series | pd.Index | pd.Categorical) -> Any:
+    """Return iterable values preserving np.float32/np.float16 precision."""
+    if isinstance(obj, (pd.Series, pd.Index)):
+        if obj.dtype in (np.float32, np.float16):
+            return obj.to_numpy()
+        if isinstance(obj.dtype, pd.Float32Dtype):
+            return [
+                pd.NA if m else v
+                for v, m in zip(obj.array._data, obj.array._mask, strict=True)
+            ]
+    return obj.tolist()
 
 
 def _convert_dataframe(
@@ -691,7 +731,7 @@ def _convert_dataframe(
         col_dtype = str(series.dtype)
         if state.collector is not None:
             state.collector.record_dtype(col_dtype)
-        col_values = series.tolist()
+        col_values = _extract_sequence_values(series)
         for row_idx, item in enumerate(col_values):
             converted = _convert_with_state(
                 item,
@@ -811,7 +851,7 @@ def _convert_with_state(
         try:
             items = [
                 _convert_with_state(item, state, f"{path}[{idx}]", depth + 1)
-                for idx, item in enumerate(value.tolist())
+                for idx, item in enumerate(_extract_sequence_values(value))
             ]
             return items if state.build_output else None
         finally:
