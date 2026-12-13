@@ -41,7 +41,12 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 
 ### `DiagnosticIssue`, `DiagnosticReport`, `TransformationSummary`, `SerializationResult`
 
-`DiagnosticReport` exposes `.issues`, `.errors`, `.warnings`, `.infos`, `.is_serializable`, `.dtypes`, `.transformations`, `.truncated`, `.format()`, `.print()`, and `.to_dict()`.
+`DiagnosticReport` exposes `.issues`, `.errors`, `.warnings`, `.infos`, `.is_serializable`, `.dtypes`, `.converted_types`, `.transformations`, `.truncated`, `.format()`, `.print()`, `.to_dict()`, `.to_json()`, and `.to_markdown()`.
+
+### Testing & CLI (`framesafe.testing`, `framesafe.cli`)
+
+- `framesafe.testing.assert_json_safe(obj, policy=None, *, strict_warnings=False, include_values=False) -> DiagnosticReport`: Pytest assertion helper raising `AssertionError` with formatted FrameSafe Doctor findings when checks fail.
+- `framesafe check <path> [--format text|json] [--policy ...]`: Inspects `.json`, `.csv`, or `.parquet` payloads (via `pyarrow`/`fastparquet`) and exits with code `1` when errors are found.
 
 | Code | Default Severity | Meaning |
 | --- | --- | --- |
@@ -64,7 +69,8 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 
 Requires `pip install "framesafe[fastapi]"`. Also lazily exported as `framesafe.FrameSafeResponse`.
 
-- `install(app, policy=None) -> app`: Attaches instance-scoped FrameSafe conversion to a `FastAPI` app or `APIRouter` (and its included routers) without global monkey-patching. Endpoints can return raw DataFrames, Series, NumPy arrays, or mixed dicts directly while preserving `response_model` validation and response filtering (`include`, `exclude`, `exclude_none`, `exclude_unset`, `by_alias`).
+- `install(app, policy=None, *, enable_metrics=False, metrics_callback=None, metrics_logger=None, metrics_counts=None) -> app`: Attaches instance-scoped FrameSafe conversion to a `FastAPI` app or `APIRouter` (and its included routers) without global monkey-patching. Endpoints can return raw DataFrames, Series, NumPy arrays, or mixed dicts directly while preserving `response_model` validation and response filtering (`include`, `exclude`, `exclude_none`, `exclude_unset`, `by_alias`).
+- `FrameSafeMiddleware(app, *, callback=None, logger=None, log_level=INFO, counts=None, log_zero_conversions=False)`: Optional ASGI middleware that counts conversions per route template and logs privacy-safe summary metadata (no raw payload values) with an optional `RouteConversionMetric` callback.
 - `FrameSafeResponse(content, status_code=200, ..., *, policy=None, inf_mode=None)`: Direct `JSONResponse` subclass. Returning a `FrameSafeResponse` instance directly from a FastAPI route bypasses `response_model` validation and `jsonable_encoder`.
 - Passing `default_response_class=FrameSafeResponse` to `FastAPI(...)` does **not** bypass FastAPI's `serialize_response` / `jsonable_encoder` for non-`Response` return values (older FastAPI releases raise `ValueError` / `PydanticSerializationError` on raw DataFrames, while newer FastAPI 0.168+ releases serialize a column-oriented dict rather than FrameSafe's record list); prefer `install(app)`.
 

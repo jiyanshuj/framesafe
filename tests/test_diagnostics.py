@@ -181,3 +181,33 @@ def test_inspect_flags_float32_widening_with_fs011() -> None:
     assert fs011[0].severity == "warning"
     assert fs011[0].column == "p"
     assert fs011[0].count == 2
+
+
+def test_report_to_json_and_to_markdown() -> None:
+    df = pd.DataFrame(
+        {
+            "score": [0.95, np.nan],
+            "tx_id": [1, JS_MAX_SAFE_INTEGER + 1],
+            "bad|col": [1, 1 + 2j],
+        }
+    )
+    report = inspect(df)
+
+    json_str = report.to_json()
+    parsed = json.loads(json_str)
+    assert parsed["is_serializable"] is False
+    assert parsed["error_count"] >= 1
+    assert parsed["transformations"]["nan_to_null"] == 1
+    assert any(issue["code"] == "FS001" for issue in parsed["issues"])
+
+    md = report.to_markdown()
+    assert "# FrameSafe Doctor Report" in md
+    assert "**Status:** Not serializable" in md
+    assert "| Code | Severity | Location | Affected | Details | Suggestion |" in md
+    assert "`FS001`" in md
+    assert "bad\\|col" in md
+    assert "`nan_to_null`: 1" in md
+
+    clean_report = inspect({"ok": [1, 2, 3]})
+    assert "**Status:** Serializable" in clean_report.to_markdown()
+    assert "No issues detected." in clean_report.to_markdown()

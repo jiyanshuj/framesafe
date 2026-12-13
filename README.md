@@ -130,13 +130,15 @@ def manual_predictions() -> FrameSafeResponse:
 
 ## FrameSafe Doctor & Loss Reports
 
-Use `inspect()` to diagnose multiple serialization issues in a single pass, or `serialize_with_report()` to capture conversion counts alongside serialized output:
+Use `inspect()` to diagnose multiple serialization issues in a single pass, `serialize_with_report()` to capture conversion counts alongside serialized output, or export reports directly for CI logs and PR comments:
 
 ```python
 from framesafe import inspect, serialize_with_report
 
 report = inspect(payload)
 report.print()
+json_report = report.to_json()
+markdown_summary = report.to_markdown()
 
 if report.is_serializable:
     result = serialize_with_report(payload)
@@ -144,7 +146,41 @@ if report.is_serializable:
     print(result.report.transformations.to_dict())
 ```
 
-Reports exclude raw data values by default (`include_values=False`) to avoid leaking sensitive payloads into logs.
+### CLI Check (`framesafe check`)
+
+Validate `.json`, `.csv`, or `.parquet` payloads from a terminal or CI step (exits with code `1` when errors are found):
+
+```bash
+framesafe check payload.json
+framesafe check predictions.csv --format json --policy "inf_mode=error,js_safe_integers=error"
+```
+
+### Pytest Helper (`assert_json_safe`)
+
+```python
+from framesafe import SerializationPolicy
+from framesafe.testing import assert_json_safe
+
+def test_api_payload_is_strictly_json_safe(sample_df):
+    assert_json_safe(sample_df, policy=SerializationPolicy(inf_mode="error"))
+```
+
+### FastAPI Route Conversion Metrics
+
+Count and log conversions per route without logging raw payload values:
+
+```python
+from framesafe.integrations.fastapi import FrameSafeMiddleware, install
+
+install(
+    app,
+    enable_metrics=True,
+    metrics_callback=lambda event: print(event.to_dict()),
+)
+# Or add FrameSafeMiddleware manually with app.add_middleware(FrameSafeMiddleware, callback=...)
+```
+
+Reports and middleware metrics exclude raw data values by default (`include_values=False`) to avoid leaking sensitive payloads into logs.
 
 ## Benchmarks
 

@@ -58,6 +58,9 @@ Homepage = "https://github.com/jiyanshujain/framesafe"
 Repository = "https://github.com/jiyanshujain/framesafe"
 Issues = "https://github.com/jiyanshujain/framesafe/issues"
 
+[project.scripts]
+framesafe = "framesafe.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

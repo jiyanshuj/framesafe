@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import logging
 import sys
 from typing import Any
 
@@ -19,7 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from framesafe import FrameSafeResponse as LazyFrameSafeResponse
 from framesafe import SerializationPolicy
 from framesafe.exceptions import MaxOutputSizeExceededError, NonFiniteValueError
-from framesafe.integrations.fastapi import FrameSafeResponse, install
+from framesafe.integrations.fastapi import (
+    FrameSafeMiddleware,
+    FrameSafeResponse,
+    RouteConversionMetric,
+    install,
+)
 
 
 class _StrictModel(BaseModel):
@@ -325,6 +331,77 @@ def test_install_policy_isolation_and_reinstall() -> None:
     # Uninstalled FastAPI app is untouched (no global monkey-patching).
     with pytest.raises(ValueError):
         TestClient(other_app).get("/raw-np")
+
+
+def test_fastapi_metrics_middleware_counts_logs_and_privacy(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[RouteConversionMetric] = []
+    shared_counts: dict[str, int] = {}
+
+    app = FastAPI()
+    install(
+        app,
+        enable_metrics=True,
+        metrics_callback=events.append,
+        metrics_counts=shared_counts,
+    )
+
+    @app.get("/items/{item_id}")
+    def get_item(item_id: int) -> Any:
+        return pd.DataFrame(
+            {
+                "item_id": [np.int64(item_id)],
+                "secret_token": ["SENSITIVE_SECRET_VALUE"],
+            }
+        )
+
+    @app.get("/async-manual")
+    async def async_manual() -> FrameSafeResponse:
+        return FrameSafeResponse({"secret_val": np.array([123456])})
+
+    @app.get("/health")
+    def health() -> PlainTextResponse:
+        return PlainTextResponse("healthy")
+
+    client = TestClient(app)
+    with caplog.at_level(logging.INFO, logger="framesafe.fastapi"):
+        assert client.get("/items/101").status_code == 200
+        assert client.get("/items/202").status_code == 200
+        assert client.get("/async-manual").status_code == 200
+        assert client.get("/health").text == "healthy"
+
+    assert shared_counts == {
+        "GET /items/{item_id}": 2,
+        "GET /async-manual": 1,
+    }
+    assert len(events) == 3
+    assert events[0].route == "/items/{item_id}"
+    assert events[0].conversions == 1
+    assert events[0].total_conversions == 1
+    assert events[1].route == "/items/{item_id}"
+    assert events[1].total_conversions == 2
+    assert events[1].status_code == 200
+    assert events[2].route == "/async-manual"
+
+    # Logs and metric objects never contain raw response payload values.
+    log_text = caplog.text
+    assert "route=/items/{item_id}" in log_text
+    assert "SENSITIVE_SECRET_VALUE" not in log_text
+    assert "123456" not in log_text
+
+    # Direct add_middleware usage without enable_metrics in install() also works.
+    direct_events: list[RouteConversionMetric] = []
+    direct_app = FastAPI()
+    direct_app.add_middleware(FrameSafeMiddleware, callback=direct_events.append)
+
+    @direct_app.get("/manual")
+    def manual_only() -> FrameSafeResponse:
+        return FrameSafeResponse({"arr": np.array([1, 2])})
+
+    assert TestClient(direct_app).get("/manual").json() == {"arr": [1, 2]}
+    assert len(direct_events) == 1
+    assert direct_events[0].route == "/manual"
 
 
 def test_lazy_export_and_optional_dependency_import_error(

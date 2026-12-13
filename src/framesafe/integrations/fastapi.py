@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import functools
 import inspect
+import logging
 import math
+import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from pathlib import PurePath
@@ -38,6 +42,132 @@ from ..config import (
 from ..serializer import dumps, serialize
 
 _RouterTargetT = TypeVar("_RouterTargetT", bound=FastAPI | APIRouter)
+_request_conversion_counter: contextvars.ContextVar[list[int] | None] = (
+    contextvars.ContextVar("framesafe_request_conversions", default=None)
+)
+_default_logger = logging.getLogger("framesafe.fastapi")
+
+
+def _record_request_conversion() -> None:
+    """Increment the per-request conversion counter when middleware is active."""
+    counter = _request_conversion_counter.get()
+    if counter is not None:
+        counter[0] += 1
+
+
+@dataclass(frozen=True, slots=True)
+class RouteConversionMetric:
+    """Privacy-safe per-route conversion metric emitted by :class:`FrameSafeMiddleware`.
+
+    Contains route metadata and conversion counts only; raw request or response
+    payload values are never stored or logged.
+    """
+
+    method: str
+    route: str
+    conversions: int
+    total_conversions: int
+    status_code: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return metric fields as a JSON-compatible dictionary."""
+        return {
+            "method": self.method,
+            "route": self.route,
+            "conversions": self.conversions,
+            "total_conversions": self.total_conversions,
+            "status_code": self.status_code,
+        }
+
+
+class FrameSafeMiddleware:
+    """ASGI middleware counting FrameSafe conversions per route without logging values.
+
+    Counts conversions triggered by :func:`install` and :class:`FrameSafeResponse`,
+    logs structured summary metadata (route template, HTTP method, conversion
+    counts, status code) with zero raw payload values, and optionally forwards
+    :class:`RouteConversionMetric` events to a callback.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        callback: Callable[[RouteConversionMetric], Any] | None = None,
+        logger: logging.Logger | None = None,
+        log_level: int = logging.INFO,
+        counts: dict[str, int] | None = None,
+        log_zero_conversions: bool = False,
+    ) -> None:
+        self.app = app
+        self.callback = callback
+        self.logger = logger if logger is not None else _default_logger
+        self.log_level = log_level
+        self.counts: dict[str, int] = counts if counts is not None else {}
+        self.log_zero_conversions = log_zero_conversions
+        self._lock = threading.Lock()
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        status_holder: list[int | None] = [None]
+        token = _request_conversion_counter.set([0])
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_status = message.get("status")
+                if isinstance(raw_status, int):
+                    status_holder[0] = raw_status
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send_wrapper)
+        finally:
+            counter = _request_conversion_counter.get()
+            _request_conversion_counter.reset(token)
+
+            req_conversions = counter[0] if counter is not None else 0
+            method = str(scope.get("method", "HTTP"))
+            route_obj = scope.get("route")
+            route_path = getattr(route_obj, "path", None) or str(scope.get("path", "/"))
+            route_key = f"{method} {route_path}"
+
+            with self._lock:
+                if req_conversions > 0:
+                    self.counts[route_key] = (
+                        self.counts.get(route_key, 0) + req_conversions
+                    )
+                total = self.counts.get(route_key, 0)
+
+            if req_conversions > 0 or self.log_zero_conversions:
+                self.logger.log(
+                    self.log_level,
+                    "framesafe route=%s method=%s conversions=%d "
+                    "total_conversions=%d status_code=%s",
+                    route_path,
+                    method,
+                    req_conversions,
+                    total,
+                    status_holder[0],
+                )
+                if self.callback is not None:
+                    metric = RouteConversionMetric(
+                        method=method,
+                        route=route_path,
+                        conversions=req_conversions,
+                        total_conversions=total,
+                        status_code=status_holder[0],
+                    )
+                    maybe_awaitable = self.callback(metric)
+                    if inspect.isawaitable(maybe_awaitable):
+                        await maybe_awaitable
 
 
 class FrameSafeResponse(JSONResponse):
@@ -81,13 +211,15 @@ class FrameSafeResponse(JSONResponse):
         )
 
     def render(self, content: Any) -> bytes:
-        return dumps(
+        rendered = dumps(
             content,
             policy=self.policy,
             inf_mode=self.inf_mode,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
+        _record_request_conversion()
+        return rendered
 
 
 def _has_registered_handler(value: Any, policy: SerializationPolicy) -> bool:
@@ -191,6 +323,7 @@ def _convert_endpoint_result(
     converted = serialize(result, policy=policy)
     if policy.max_output_bytes is not None:
         dumps(converted, policy=policy, ensure_ascii=False, separators=(",", ":"))
+    _record_request_conversion()
     return converted
 
 
@@ -385,6 +518,11 @@ def _install_on_router(
 def install(
     app: _RouterTargetT,
     policy: SerializationPolicy | None = None,
+    *,
+    enable_metrics: bool = False,
+    metrics_callback: Callable[[RouteConversionMetric], Any] | None = None,
+    metrics_logger: logging.Logger | None = None,
+    metrics_counts: dict[str, int] | None = None,
 ) -> _RouterTargetT:
     """Install automatic FrameSafe response serialization on a FastAPI app or router.
 
@@ -402,6 +540,8 @@ def install(
           ORM ``from_attributes`` continue to work normally.
         * Endpoints returning a Starlette/FastAPI ``Response`` instance directly
           bypass automatic conversion.
+        * Pass ``enable_metrics=True`` or ``metrics_callback=...`` to attach
+          :class:`FrameSafeMiddleware` (no raw payload values logged).
     """
     resolved_policy = policy if policy is not None else SerializationPolicy()
     target_router = app.router if isinstance(app, FastAPI) else app
@@ -411,4 +551,32 @@ def install(
             f"got {type(app).__name__}."
         )
     _install_on_router(target_router, resolved_policy)
+    wants_metrics = (
+        enable_metrics
+        or metrics_callback is not None
+        or metrics_logger is not None
+        or metrics_counts is not None
+    )
+    if wants_metrics:
+        if not isinstance(app, FastAPI):
+            raise ValueError(
+                "Metrics middleware can only be attached to a FastAPI application, "
+                "not a standalone APIRouter."
+            )
+        if not getattr(app, "_framesafe_metrics_installed", False):
+            app.add_middleware(
+                FrameSafeMiddleware,
+                callback=metrics_callback,
+                logger=metrics_logger,
+                counts=metrics_counts,
+            )
+            app._framesafe_metrics_installed = True  # type: ignore[attr-defined]
     return app
+
+
+__all__ = [
+    "FrameSafeMiddleware",
+    "FrameSafeResponse",
+    "RouteConversionMetric",
+    "install",
+]
