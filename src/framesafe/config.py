@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -29,12 +30,20 @@ _VALID_BYTES_MODES = frozenset({"base64", "error"})
 _VALID_INDEX_MODES = frozenset({"drop", "include", "error"})
 _VALID_MULTIINDEX_MODES = frozenset({"join", "nest"})
 
+_GLOBAL_TYPE_LOCK = threading.RLock()
 _GLOBAL_TYPE_HANDLERS: dict[type[Any], Callable[[Any], Any]] = {}
 
 
-def _validate_positive_int(value: int | None, name: str) -> None:
+def _validate_positive_int(
+    value: int | None,
+    name: str,
+    *,
+    allow_none: bool = True,
+) -> None:
     if value is None:
-        return
+        if allow_none:
+            return
+        raise ValueError(f"Invalid {name} {value!r}. Expected an integer >= 1.")
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"Invalid {name} {value!r}. Expected an integer >= 1.")
 
@@ -161,7 +170,7 @@ class SerializationPolicy:
         object.__setattr__(
             self, "type_handlers", _validate_type_handlers(self.type_handlers)
         )
-        _validate_positive_int(self.max_depth, "max_depth")
+        _validate_positive_int(self.max_depth, "max_depth", allow_none=False)
         _validate_positive_int(self.max_objects, "max_objects")
         _validate_positive_int(self.max_output_bytes, "max_output_bytes")
 
@@ -199,23 +208,27 @@ def register_type(
         merged = dict(policy.type_handlers) if policy.type_handlers else {}
         merged[cls] = fn
         return replace(policy, type_handlers=merged)
-    _GLOBAL_TYPE_HANDLERS[cls] = fn
+    with _GLOBAL_TYPE_LOCK:
+        _GLOBAL_TYPE_HANDLERS[cls] = fn
     return fn
 
 
 def unregister_type(cls: type[Any]) -> None:
     """Remove a custom type converter from the global registry if present."""
-    _GLOBAL_TYPE_HANDLERS.pop(cls, None)
+    with _GLOBAL_TYPE_LOCK:
+        _GLOBAL_TYPE_HANDLERS.pop(cls, None)
 
 
 def clear_registered_types() -> None:
     """Clear all globally registered custom type converters."""
-    _GLOBAL_TYPE_HANDLERS.clear()
+    with _GLOBAL_TYPE_LOCK:
+        _GLOBAL_TYPE_HANDLERS.clear()
 
 
 def get_registered_types() -> Mapping[type[Any], Callable[[Any], Any]]:
-    """Return a read-only view of globally registered custom type converters."""
-    return MappingProxyType(_GLOBAL_TYPE_HANDLERS)
+    """Return an immutable snapshot of globally registered custom type converters."""
+    with _GLOBAL_TYPE_LOCK:
+        return MappingProxyType(dict(_GLOBAL_TYPE_HANDLERS))
 
 
 DEFAULT_POLICY = SerializationPolicy()

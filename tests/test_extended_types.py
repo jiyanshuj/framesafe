@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import datetime
 import decimal
 import enum
 import pathlib
+import threading
 import uuid
 
 import numpy as np
 import pandas as pd
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    computed_field,
+    field_serializer,
+    model_serializer,
+)
 
 from framesafe import (
     JS_MAX_SAFE_INTEGER,
     FrameSafeError,
+    MaxDepthExceededError,
+    MissingValueError,
     NonFiniteValueError,
     SerializationPolicy,
     UnsafeIntegerError,
@@ -159,3 +169,169 @@ def test_policy_and_global_custom_type_handlers_are_subject_to_safety_policies()
     # After unregistering, unknown type still fails with UnsupportedTypeError + path
     with pytest.raises(UnsupportedTypeError, match=r"\$\['obj'\]"):
         serialize({"obj": _CustomBox("x")})
+
+
+def test_pydantic_models_never_bypass_safety_policies_or_custom_handlers() -> None:
+    ts = datetime.datetime(2026, 5, 1, 12, 30, 0, tzinfo=datetime.timezone.utc)
+
+    class _Inner(BaseModel):
+        score: float
+        ratio: float
+        price: decimal.Decimal
+        raw: bytes
+        created_at: datetime.datetime
+
+    class _Outer(BaseModel):
+        inner: _Inner
+        note: str
+
+    sample = _Outer(
+        inner=_Inner(
+            score=float("nan"),
+            ratio=float("inf"),
+            price=decimal.Decimal("12.50"),
+            raw=b"hello",
+            created_at=ts,
+        ),
+        note="ok",
+    )
+
+    with pytest.raises(MissingValueError):
+        serialize(sample, nan_mode="error")
+    with pytest.raises(NonFiniteValueError):
+        serialize(sample, inf_mode="error")
+    with pytest.raises(UnsupportedTypeError):
+        serialize(sample, bytes_mode="error")
+
+    res = serialize_with_report(
+        sample,
+        inf_mode="string",
+        decimal_mode="float",
+        bytes_mode="base64",
+        datetime_mode="epoch_ms",
+    )
+    assert res.data == {
+        "inner": {
+            "score": None,
+            "ratio": "Infinity",
+            "price": 12.5,
+            "raw": base64.b64encode(b"hello").decode("ascii"),
+            "created_at": int(ts.timestamp() * 1000),
+        },
+        "note": "ok",
+    }
+    assert "_Outer" in res.report.converted_types
+    assert "_Inner" in res.report.converted_types
+    assert res.report.transformations.nan_to_null == 1
+    assert res.report.transformations.inf_to_string == 1
+    assert res.report.transformations.timestamps_converted == 1
+
+    # Nested Pydantic model can be overridden with a custom type handler
+    custom_res = serialize(
+        sample,
+        policy=SerializationPolicy(
+            type_handlers={_Inner: lambda m: {"override_price": m.price}}
+        ),
+    )
+    assert custom_res == {
+        "inner": {"override_price": "12.50"},
+        "note": "ok",
+    }
+
+    # max_depth catches deeply nested BaseModels consistently
+    with pytest.raises(MaxDepthExceededError):
+        serialize(sample, max_depth=1)
+
+    # Custom @field_serializer / @computed_field / @model_serializer outputs
+    # still obey FrameSafe policies.
+    class _WithFieldSerializer(BaseModel):
+        raw_val: float
+        tag: int
+
+        @field_serializer("tag")
+        def _ser_tag(self, v: int) -> decimal.Decimal:
+            return decimal.Decimal(f"{v}.25")
+
+        @computed_field  # type: ignore[prop-decorator]
+        @property
+        def payload_bytes(self) -> bytes:
+            return b"abc"
+
+    fs_model = _WithFieldSerializer(raw_val=float("inf"), tag=4)
+    assert serialize(fs_model, decimal_mode="float") == {
+        "raw_val": None,
+        "tag": 4.25,
+        "payload_bytes": base64.b64encode(b"abc").decode("ascii"),
+    }
+    with pytest.raises(NonFiniteValueError):
+        serialize(fs_model, inf_mode="error")
+    with pytest.raises(UnsupportedTypeError):
+        serialize(fs_model, bytes_mode="error")
+
+    class _WithModelSerializer(BaseModel):
+        val: float
+
+        @model_serializer
+        def _ser_model(self) -> dict[str, object]:
+            return {"custom": self.val}
+
+    ms_model = _WithModelSerializer(val=float("nan"))
+    assert serialize(ms_model) == {"custom": None}
+    with pytest.raises(MissingValueError):
+        serialize(ms_model, nan_mode="error")
+
+
+def test_handler_recursion_exceptions_and_thread_safe_snapshot() -> None:
+    # Handler producing a fresh object every time terminates at max_depth cleanly.
+    policy_recursive = SerializationPolicy(
+        max_depth=4,
+        type_handlers={_CustomBox: lambda box: _CustomBox(box.value)},
+    )
+    with pytest.raises(MaxDepthExceededError):
+        serialize(_CustomBox("loop"), policy=policy_recursive)
+
+    # Broken custom handler propagates on serialize() and reports FS001 in inspect().
+    def _boom(_box: _CustomBox) -> object:
+        raise RuntimeError("SECRET_INTERNAL_DETAIL")
+
+    broken_policy = SerializationPolicy(type_handlers={_CustomBox: _boom})
+    with pytest.raises(RuntimeError, match="SECRET_INTERNAL_DETAIL"):
+        serialize({"item": _CustomBox(1)}, policy=broken_policy)
+
+    report = inspect({"item": _CustomBox(1), "ok": float("nan")}, policy=broken_policy)
+    assert report.is_serializable is False
+    fs001 = next(i for i in report.issues if i.code == "FS001")
+    assert "SECRET_INTERNAL_DETAIL" not in fs001.message
+    assert "RuntimeError" in fs001.message
+
+    # Thread-safe global registry snapshot isolation:
+    # mutations on another thread mid-traversal do not crash or change active handlers.
+    class _OtherBox:
+        def __init__(self, v: object) -> None:
+            self.v = v
+
+    started = threading.Event()
+    mutated = threading.Event()
+
+    def _slow_box_handler(box: _CustomBox) -> object:
+        started.set()
+        mutated.wait(timeout=2.0)
+        return box.value
+
+    def _concurrent_mutator() -> None:
+        started.wait(timeout=2.0)
+        register_type(_OtherBox, lambda o: o.v)
+        unregister_type(_CustomBox)
+        mutated.set()
+
+    try:
+        register_type(_CustomBox, _slow_box_handler)
+        t = threading.Thread(target=_concurrent_mutator)
+        t.start()
+        # _CustomBox handler started before mutator unregistered it;
+        # _OtherBox was registered mid-traversal so snapshot does not see it.
+        with pytest.raises(UnsupportedTypeError):
+            serialize({"a": _CustomBox(_OtherBox(123))})
+        t.join(timeout=2.0)
+    finally:
+        clear_registered_types()
