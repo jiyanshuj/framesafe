@@ -1,0 +1,57 @@
+"""Tests for datetime, date, time, timedelta, Timestamp, and Period."""
+
+from __future__ import annotations
+
+import datetime
+
+import numpy as np
+import pandas as pd
+
+from framesafe import serialize
+
+
+def test_iso_datetime_and_timedelta_serialization() -> None:
+    tz_utc = datetime.timezone.utc
+    payload = {
+        "py_dt": datetime.datetime(2026, 3, 10, 14, 30, 0, tzinfo=tz_utc),
+        "py_date": datetime.date(2026, 3, 10),
+        "py_time": datetime.time(14, 30, 5),
+        "py_td": datetime.timedelta(minutes=5),
+        "pd_ts": pd.Timestamp("2026-03-10T14:30:00+00:00"),
+        "pd_nat": pd.NaT,
+        "pd_td": pd.Timedelta(seconds=45),
+        "np_dt64": np.datetime64("2026-03-10T14:30:00"),
+        "np_dt64_nat": np.datetime64("NaT"),
+        "np_td64": np.timedelta64(90, "s"),
+        "np_td64_nat": np.timedelta64("NaT"),
+        "pd_period": pd.Period("2026-03", freq="M"),
+    }
+    assert serialize(payload) == {
+        "py_dt": "2026-03-10T14:30:00+00:00",
+        "py_date": "2026-03-10",
+        "py_time": "14:30:05",
+        "py_td": "P0DT0H5M0S",
+        "pd_ts": "2026-03-10T14:30:00+00:00",
+        "pd_nat": None,
+        "pd_td": "P0DT0H0M45S",
+        "np_dt64": "2026-03-10T14:30:00",
+        "np_dt64_nat": None,
+        "np_td64": "P0DT0H1M30S",
+        "np_td64_nat": None,
+        "pd_period": "2026-03",
+    }
+
+
+def test_epoch_ms_datetime_mode() -> None:
+    payload = {
+        "pd_ts": pd.Timestamp("2026-01-01T00:00:00Z"),
+        "py_dt": datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
+        "py_date": datetime.date(2026, 1, 1),
+        "np_dt64": np.datetime64("2026-01-01T00:00:00"),
+    }
+    assert serialize(payload, datetime_mode="epoch_ms") == {
+        "pd_ts": 1767225600000,
+        "py_dt": 1767225600000,
+        "py_date": 1767225600000,
+        "np_dt64": 1767225600000,
+    }

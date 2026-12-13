@@ -1,0 +1,199 @@
+"""Tests for DataFrame serialization, nested structures, policies, and errors."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from framesafe import (
+    FrameSafeError,
+    SerializationPolicy,
+    UnsupportedTypeError,
+    dumps,
+    serialize,
+    to_json_compatible,
+)
+
+
+class _CustomObject:
+    pass
+
+
+def test_dataframe_to_records_and_dumps() -> None:
+    df = pd.DataFrame(
+        {
+            "name": ["Alex", "John"],
+            "score": [95.5, float("nan")],
+            "active": [True, False],
+        }
+    )
+
+    records = serialize(df)
+    assert records == [
+        {"name": "Alex", "score": 95.5, "active": True},
+        {"name": "John", "score": None, "active": False},
+    ]
+    assert to_json_compatible(df) == records
+
+    raw = dumps(df)
+    assert "NaN" not in raw
+    assert json.loads(raw) == records
+
+
+def test_dataframe_empty() -> None:
+    assert serialize(pd.DataFrame()) == []
+    assert serialize(pd.DataFrame(columns=["a", "b"])) == []
+
+
+def test_dataframe_mixed_dtypes_and_precision() -> None:
+    big_int = 9_007_199_254_740_995  # Exceeds 2**53
+    precise_float = 1.1234567890123456
+    df = pd.DataFrame(
+        {
+            "big": [big_int],
+            "val": [precise_float],
+            "tier": pd.Series(pd.Categorical(["gold"])),
+        }
+    )
+
+    records = serialize(df)
+    assert records == [{"big": big_int, "val": precise_float, "tier": "gold"}]
+    assert type(records[0]["big"]) is int
+
+
+def test_dataframe_non_string_and_duplicate_columns() -> None:
+    df_int_cols = pd.DataFrame(
+        [[10, 20]], columns=[np.int64(1), pd.Timestamp("2026-01-01")]
+    )
+    assert serialize(df_int_cols) == [{1: 10, "2026-01-01T00:00:00": 20}]
+
+    df_dup = pd.DataFrame([[1, 2]], columns=["a", "a"])
+    assert serialize(df_dup) == [{"a": 2}]
+
+
+def test_nested_structures_series_index_and_categorical() -> None:
+    payload = {
+        "series": pd.Series([1, pd.NA, 3], dtype="Int64"),
+        "index": pd.Index([pd.Timestamp("2026-02-01"), pd.NaT]),
+        "cat": pd.Categorical(["low", "high", None]),
+        "tuple_items": (np.int64(7), {"arr": np.array([1.0, np.nan])}),
+        "df": pd.DataFrame(
+            {"meta": [{"vals": np.array([1, np.nan])}, {"vals": (2, pd.NA)}]}
+        ),
+    }
+
+    assert serialize(payload) == {
+        "series": [1, None, 3],
+        "index": ["2026-02-01T00:00:00", None],
+        "cat": ["low", "high", None],
+        "tuple_items": [7, {"arr": [1.0, None]}],
+        "df": [
+            {"meta": {"vals": [1.0, None]}},
+            {"meta": {"vals": [2, None]}},
+        ],
+    }
+
+
+def test_original_inputs_are_not_mutated() -> None:
+    df = pd.DataFrame(
+        {"a": [1.0, np.nan, np.inf], "b": [pd.Timestamp("2026-01-01"), pd.NaT, None]}
+    )
+    df_copy = df.copy(deep=True)
+    arr = np.array([[1.0, np.nan], [np.inf, 2.0]])
+    arr_copy = arr.copy()
+    nested = {"df": df, "arr": arr, "items": [np.int64(5), float("nan")]}
+
+    result = serialize(nested)
+    assert result["items"] == [5, None]
+    assert df.equals(df_copy)
+    assert np.array_equal(arr, arr_copy, equal_nan=True)
+    assert isinstance(nested["items"][0], np.int64)
+    assert np.isnan(nested["items"][1])
+
+
+def test_serialization_policy_configuration_and_validation() -> None:
+    policy = SerializationPolicy(
+        inf_mode="string", nan_mode="null", datetime_mode="epoch_ms"
+    )
+    payload = {
+        "inf": np.inf,
+        "ts": pd.Timestamp("2026-01-01T00:00:00Z"),
+    }
+    assert serialize(payload, policy=policy) == {
+        "inf": "Infinity",
+        "ts": 1767225600000,
+    }
+    assert serialize(payload, policy=policy, inf_mode="null") == {
+        "inf": None,
+        "ts": 1767225600000,
+    }
+
+    with pytest.raises(ValueError, match="Invalid inf_mode"):
+        SerializationPolicy(inf_mode="drop")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid nan_mode"):
+        SerializationPolicy(nan_mode="drop")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid datetime_mode"):
+        SerializationPolicy(datetime_mode="rfc")  # type: ignore[arg-type]
+
+
+def test_dumps_rejects_allow_nan_true_and_forwards_kwargs() -> None:
+    with pytest.raises(ValueError, match="allow_nan=True is not permitted"):
+        dumps({"a": 1}, allow_nan=True)
+
+    assert (
+        dumps({"a": 1}, allow_nan=False, indent=2, sort_keys=True) == '{\n  "a": 1\n}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "expected_type"),
+    [
+        (1 + 2j, "complex"),
+        (np.complex128(1 + 2j), "complex128"),
+        ({1, 2, 3}, "set"),
+        (b"raw-bytes", "bytes"),
+        (np.bytes_(b"np-bytes"), "bytes_"),
+        (_CustomObject(), "_CustomObject"),
+    ],
+)
+def test_unsupported_types_raise_descriptive_error(
+    bad_value: object,
+    expected_type: str,
+) -> None:
+    payload = {"outer": [{"inner": bad_value}]}
+    with pytest.raises(UnsupportedTypeError) as exc_info:
+        serialize(payload)
+
+    err = exc_info.value
+    assert isinstance(err, TypeError)
+    assert isinstance(err, FrameSafeError)
+    assert expected_type in str(err)
+    assert "$['outer'][0]['inner']" in str(err)
+
+
+def test_unsupported_dict_key_and_dataframe_cell() -> None:
+    with pytest.raises(UnsupportedTypeError, match=r"\$\.<key>"):
+        serialize({("a", "b"): 1})
+
+    df = pd.DataFrame({"col": [1, _CustomObject()]})
+    with pytest.raises(UnsupportedTypeError, match=r"\$\[1\]\['col'\]"):
+        serialize(df)
+
+
+def test_circular_reference_raises_and_shared_dag_succeeds() -> None:
+    shared = [np.int64(1), float("nan")]
+    dag = {"first": shared, "second": shared}
+    assert serialize(dag) == {"first": [1, None], "second": [1, None]}
+
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(FrameSafeError, match="Circular reference detected"):
+        serialize(cyclic_list)
+
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+    with pytest.raises(FrameSafeError, match="Circular reference detected"):
+        serialize(cyclic_dict)
