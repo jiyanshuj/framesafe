@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `np.float32` and `np.float16` now default to `float32_mode="shortest"` (e.g., `np.float32(0.1)` serializes as `0.1` instead of `0.10000000149011612`); pass `float32_mode="widen"` for the previous behavior.
+- `SerializationPolicy.max_objects` now defaults to `None` (unbounded) so large DataFrames (such as 250k+ or 1M rows) serialize without failing; pass `max_objects=...` as an opt-in safety limit for untrusted inputs.
 
 ## [0.2.0] - 2026-12-13
 

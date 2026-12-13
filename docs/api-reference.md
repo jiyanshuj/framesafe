@@ -32,7 +32,7 @@ Perform conversion and diagnostics in a single shared pass, returning `Serializa
 - `js_safe_integers`: `"allow"` (default), `"error"`, or `"stringify"` for integers outside `[-9007199254740991, 9007199254740991]`.
 - `float32_mode`: `"shortest"` (default) for shortest round-trip decimal representation or `"widen"` for direct `float64` widening.
 - `max_depth`: Maximum container nesting depth (default `128`).
-- `max_objects`: Maximum visited objects/cells (`1_000_000` by default, or `None`).
+- `max_objects`: Optional opt-in cap on visited objects/cells (`None` by default, unbounded; set e.g. `max_objects=1_000_000` as a guard for untrusted inputs).
 - `max_output_bytes`: Optional UTF-8 byte cap enforced by `dumps()` (default `None`).
 
 ### `DiagnosticIssue`, `DiagnosticReport`, `TransformationSummary`, `SerializationResult`

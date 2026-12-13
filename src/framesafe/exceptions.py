@@ -71,7 +71,11 @@ class MaxObjectsExceededError(FrameSafeError, ValueError):
     def __init__(self, max_objects: int, path: str = "$") -> None:
         self.max_objects = max_objects
         self.path = path
-        super().__init__(f"Maximum object count ({max_objects}) exceeded at {path}.")
+        super().__init__(
+            f"Maximum object count ({max_objects}) exceeded at {path}. "
+            "Pass max_objects=None or increase SerializationPolicy(max_objects=...) "
+            "to allow larger payloads."
+        )
 
 
 class MaxOutputSizeExceededError(FrameSafeError, ValueError):

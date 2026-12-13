@@ -45,8 +45,9 @@ class SerializationPolicy:
             direct ``float64`` widening).
         max_depth: Maximum container nesting depth allowed before raising
             ``MaxDepthExceededError`` (default ``128``).
-        max_objects: Optional maximum number of visited values/cells before
-            raising ``MaxObjectsExceededError`` (default ``1_000_000``).
+        max_objects: Optional opt-in maximum number of visited values/cells
+            before raising ``MaxObjectsExceededError`` (default ``None``,
+            unbounded; set e.g. ``1_000_000`` for untrusted inputs).
         max_output_bytes: Optional maximum UTF-8 JSON byte length enforced in
             ``dumps()`` before raising ``MaxOutputSizeExceededError``.
     """
@@ -57,7 +58,7 @@ class SerializationPolicy:
     js_safe_integers: JsIntegerMode = "allow"
     float32_mode: Float32Mode = "shortest"
     max_depth: int = 128
-    max_objects: int | None = 1_000_000
+    max_objects: int | None = None
     max_output_bytes: int | None = None
 
     def __post_init__(self) -> None:

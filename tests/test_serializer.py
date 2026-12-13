@@ -259,8 +259,17 @@ def test_js_safe_integer_modes_and_resource_limits() -> None:
     with pytest.raises(UnsafeIntegerError, match=r"\$\['id'\]"):
         serialize(payload, js_safe_integers="error")
 
-    with pytest.raises(MaxObjectsExceededError, match=r"Maximum object count \(3\)"):
+    with pytest.raises(
+        MaxObjectsExceededError,
+        match=r"Maximum object count \(3\).*max_objects=None",
+    ):
         serialize([1, 2, 3, 4], max_objects=3)
+
+    # Default policy allows >1M objects (e.g., 1M x 8 DataFrame) without opt-in limit
+    big_df = pd.DataFrame(
+        {f"c{i}": np.arange(1_000_000, dtype=np.int64) for i in range(8)}
+    )
+    assert len(serialize(big_df)) == 1_000_000
 
     with pytest.raises(
         MaxOutputSizeExceededError, match=r"max_output_bytes \(5 bytes\)"
