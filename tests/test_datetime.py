@@ -48,10 +48,16 @@ def test_epoch_ms_datetime_mode() -> None:
         "py_dt": datetime.datetime(2026, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc),
         "py_date": datetime.date(2026, 1, 1),
         "np_dt64": np.datetime64("2026-01-01T00:00:00"),
+        "pre_1970": pd.Timestamp("1969-12-31T23:59:59.500Z"),
+        "far_future_s": pd.Timestamp("2300-01-01T00:00:00Z").as_unit("s"),
+        "tz_kolkata": pd.Timestamp("2026-06-01T12:00:00", tz="Asia/Kolkata"),
     }
     assert serialize(payload, datetime_mode="epoch_ms") == {
         "pd_ts": 1767225600000,
         "py_dt": 1767225600000,
         "py_date": 1767225600000,
         "np_dt64": 1767225600000,
+        "pre_1970": -500,
+        "far_future_s": 10413792000000,
+        "tz_kolkata": 1780295400000,
     }

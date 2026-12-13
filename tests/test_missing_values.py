@@ -22,8 +22,7 @@ def test_missing_values_convert_to_none() -> None:
         }
     )
 
-    records = serialize(df)
-    assert records == [
+    assert serialize(df) == [
         {
             "i": 1,
             "f": 1.5,
@@ -39,7 +38,20 @@ def test_missing_values_convert_to_none() -> None:
             "ts": None,
         },
     ]
-    assert json.loads(dumps(df)) == records
+    assert json.loads(dumps(df)) == serialize(df)
+
+
+def test_sparse_and_nullable_uint64() -> None:
+    df = pd.DataFrame(
+        {
+            "u64": pd.Series([18_446_744_073_709_551_615, pd.NA], dtype="UInt64"),
+            "sp": pd.Series(pd.arrays.SparseArray([0.0, np.nan])),
+        }
+    )
+    assert serialize(df) == [
+        {"u64": 18_446_744_073_709_551_615, "sp": 0.0},
+        {"u64": None, "sp": None},
+    ]
 
 
 def test_nan_mode_error_raises_on_nan_nat_and_pd_na() -> None:

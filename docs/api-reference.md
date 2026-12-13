@@ -2,7 +2,7 @@
 
 ## Core Functions (`framesafe`)
 
-### `serialize(data, *, policy=None, inf_mode=None, nan_mode=None, datetime_mode=None)`
+### `serialize(data, *, policy=None, inf_mode=None, nan_mode=None, datetime_mode=None, max_depth=None)`
 
 *(Alias: `to_json_compatible`)*
 
@@ -14,20 +14,23 @@ Convert Pandas, NumPy, and nested Python objects into a new structure composed s
 - `policy` (`SerializationPolicy | None`, keyword-only): Optional base policy object. Defaults to `DEFAULT_POLICY`.
 - `inf_mode` (`Literal["null", "error", "string"] | None`, keyword-only): Optional override for `+inf` / `-inf` handling.
 - `nan_mode` (`Literal["null", "error"] | None`, keyword-only): Optional override for `NaN`, `NaT`, and `pd.NA` handling.
-- `datetime_mode` (`Literal["iso", "epoch_ms"] | None`, keyword-only): Optional override for datetime/timestamp serialization.
+- `datetime_mode` (`Literal["iso", "epoch_ms"] | None`, keyword-only): Optional override for datetime/timestamp serialization (`datetime.time` and timedelta types always use ISO 8601).
+- `max_depth` (`int | None`, keyword-only): Optional override for maximum container nesting depth (default `128`).
 
 **Returns:** `Any` — A new JSON-compatible Python object. Original inputs are never mutated.
 
 **Raises:**
-- `ValueError`: If an invalid mode is provided.
+- `ValueError`: If an invalid mode or `max_depth < 1` is provided.
 - `NonFiniteValueError`: If `+inf` or `-inf` is encountered with `inf_mode="error"`.
 - `MissingValueError`: If `NaN`, `NaT`, or `pd.NA` is encountered with `nan_mode="error"`.
+- `KeyCollisionError`: If duplicate DataFrame column names or dictionary keys collide in JSON.
+- `MaxDepthExceededError`: If container nesting exceeds `max_depth`.
 - `UnsupportedTypeError`: If an unsupported type is encountered as a value or dictionary key.
 - `FrameSafeError`: If a circular reference is detected in nested containers.
 
 ---
 
-### `dumps(data, *, policy=None, inf_mode=None, nan_mode=None, datetime_mode=None, **json_kwargs)`
+### `dumps(data, *, policy=None, inf_mode=None, nan_mode=None, datetime_mode=None, max_depth=None, **json_kwargs)`
 
 Convert `data` using `serialize` and serialize to a strict RFC 8259 JSON string with `json.dumps(..., allow_nan=False)`.
 
@@ -40,13 +43,14 @@ Convert `data` using `serialize` and serialize to a strict RFC 8259 JSON string 
 
 ---
 
-### `SerializationPolicy(inf_mode="null", nan_mode="null", datetime_mode="iso")`
+### `SerializationPolicy(inf_mode="null", nan_mode="null", datetime_mode="iso", max_depth=128)`
 
 Frozen dataclass encapsulating serialization behavior:
 
 - `inf_mode`: `"null"` (default), `"error"`, or `"string"`.
 - `nan_mode`: `"null"` (default) or `"error"`.
 - `datetime_mode`: `"iso"` (default) or `"epoch_ms"`.
+- `max_depth`: Maximum nesting depth before raising `MaxDepthExceededError` (default `128`).
 
 ---
 
@@ -72,3 +76,7 @@ All exceptions are re-exported from the top-level `framesafe` package.
 - **`UnsupportedTypeError(FrameSafeError, TypeError)`**: Raised when an unsupported object type is encountered. Exposes `.value_type` and `.path` (e.g. `"$['rows'][0]['bad']"`).
 - **`NonFiniteValueError(FrameSafeError, ValueError)`**: Raised when `+inf` or `-inf` is encountered with `inf_mode="error"`. Exposes `.value` and `.path`.
 - **`MissingValueError(FrameSafeError, ValueError)`**: Raised when `NaN`, `NaT`, or `pd.NA` is encountered with `nan_mode="error"`. Exposes `.value` and `.path`.
+- **`KeyCollisionError(FrameSafeError, ValueError)`**: Raised when duplicate DataFrame columns or colliding dictionary keys would overwrite data in JSON. Exposes `.json_key` and `.path`.
+- **`MaxDepthExceededError(FrameSafeError, ValueError)`**: Raised when container nesting exceeds `max_depth`. Exposes `.max_depth` and `.path`.
+
+> **JavaScript Precision Note:** RFC 8259 JSON and FrameSafe preserve full 64-bit integers (`int64` / `uint64`), while JavaScript `JSON.parse()` converts numbers to IEEE-754 float64 and loses precision beyond `Number.MAX_SAFE_INTEGER` (`2**53 - 1 = 9007199254740991`). Convert 64-bit IDs to strings if browser clients consume them directly.

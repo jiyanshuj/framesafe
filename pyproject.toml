@@ -32,6 +32,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
@@ -52,9 +53,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jiyanshuj/framesafe"
-Repository = "https://github.com/jiyanshuj/framesafe"
-Issues = "https://github.com/jiyanshuj/framesafe/issues"
+Homepage = "https://github.com/jiyanshujain/framesafe"
+Repository = "https://github.com/jiyanshujain/framesafe"
+Issues = "https://github.com/jiyanshujain/framesafe/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

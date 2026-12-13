@@ -41,3 +41,25 @@ class MissingValueError(FrameSafeError, ValueError):
         super().__init__(
             f"Missing value {value!r} encountered at {path} with nan_mode='error'."
         )
+
+
+class KeyCollisionError(FrameSafeError, ValueError):
+    """Raised when duplicate columns or dictionary keys collide during serialization."""
+
+    def __init__(self, json_key: str, path: str = "$") -> None:
+        self.json_key = json_key
+        self.path = path
+        super().__init__(
+            f"Key collision for JSON key {json_key!r} at {path}. "
+            "Duplicate DataFrame column names or keys that serialize to the same "
+            "JSON key are rejected to prevent silent data loss."
+        )
+
+
+class MaxDepthExceededError(FrameSafeError, ValueError):
+    """Raised when container nesting exceeds the configured max_depth limit."""
+
+    def __init__(self, max_depth: int, path: str = "$") -> None:
+        self.max_depth = max_depth
+        self.path = path
+        super().__init__(f"Maximum nesting depth ({max_depth}) exceeded at {path}.")

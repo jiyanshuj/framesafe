@@ -13,6 +13,8 @@ from .config import (
 )
 from .exceptions import (
     FrameSafeError,
+    KeyCollisionError,
+    MaxDepthExceededError,
     MissingValueError,
     NonFiniteValueError,
     UnsupportedTypeError,
@@ -27,6 +29,8 @@ __all__ = [
     "FrameSafeError",
     "FrameSafeResponse",
     "InfinityMode",
+    "KeyCollisionError",
+    "MaxDepthExceededError",
     "MissingMode",
     "MissingValueError",
     "NonFiniteValueError",

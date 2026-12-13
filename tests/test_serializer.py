@@ -10,6 +10,8 @@ import pytest
 
 from framesafe import (
     FrameSafeError,
+    KeyCollisionError,
+    MaxDepthExceededError,
     SerializationPolicy,
     UnsupportedTypeError,
     dumps,
@@ -43,9 +45,10 @@ def test_dataframe_to_records_and_dumps() -> None:
     assert json.loads(raw) == records
 
 
-def test_dataframe_empty() -> None:
+def test_dataframe_empty_and_zero_columns() -> None:
     assert serialize(pd.DataFrame()) == []
     assert serialize(pd.DataFrame(columns=["a", "b"])) == []
+    assert serialize(pd.DataFrame(index=[0, 1])) == [{}, {}]
 
 
 def test_dataframe_mixed_dtypes_and_precision() -> None:
@@ -71,7 +74,44 @@ def test_dataframe_non_string_and_duplicate_columns() -> None:
     assert serialize(df_int_cols) == [{1: 10, "2026-01-01T00:00:00": 20}]
 
     df_dup = pd.DataFrame([[1, 2]], columns=["a", "a"])
-    assert serialize(df_dup) == [{"a": 2}]
+    with pytest.raises(KeyCollisionError, match=r"columns\[1\]"):
+        serialize(df_dup)
+
+    df_empty_dup = pd.DataFrame(columns=["a", "a"])
+    with pytest.raises(KeyCollisionError, match=r"columns\[1\]"):
+        serialize(df_empty_dup)
+
+    df_json_dup = pd.DataFrame([[1, 2]], columns=[1, "1"])
+    with pytest.raises(KeyCollisionError, match=r"JSON key '1'"):
+        serialize(df_json_dup)
+
+
+def test_dataframe_multiindex() -> None:
+    mi_cols = pd.MultiIndex.from_tuples([("a", "x"), ("a", "y")])
+    df_mi_cols = pd.DataFrame([[1, 2]], columns=mi_cols)
+    with pytest.raises(UnsupportedTypeError, match=r"columns\[0\]"):
+        serialize(df_mi_cols)
+
+    df_mi_rows = pd.DataFrame({"v": [1, 2]}, index=mi_cols)
+    assert serialize(df_mi_rows) == [{"v": 1}, {"v": 2}]
+    assert serialize(mi_cols) == [["a", "x"], ["a", "y"]]
+
+
+@pytest.mark.parametrize(
+    "colliding_dict",
+    [
+        {None: "a", float("nan"): "b"},
+        {1: "int", "1": "str"},
+        {True: "bool", "true": "str"},
+        {None: "none", "null": "str"},
+        {float("inf"): "inf", "null": "str"},
+    ],
+)
+def test_dict_key_collisions_raise_key_collision_error(
+    colliding_dict: dict[object, object],
+) -> None:
+    with pytest.raises(KeyCollisionError):
+        serialize(colliding_dict)
 
 
 def test_nested_structures_series_index_and_categorical() -> None:
@@ -137,6 +177,26 @@ def test_serialization_policy_configuration_and_validation() -> None:
         SerializationPolicy(nan_mode="drop")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid datetime_mode"):
         SerializationPolicy(datetime_mode="rfc")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid max_depth"):
+        SerializationPolicy(max_depth=0)
+    with pytest.raises(ValueError, match="Invalid max_depth"):
+        SerializationPolicy(max_depth=True)  # type: ignore[arg-type]
+
+
+def test_max_depth_prevents_recursion_dos() -> None:
+    deep: list[object] = []
+    cur = deep
+    for _ in range(1500):
+        nxt: list[object] = []
+        cur.append(nxt)
+        cur = nxt
+
+    with pytest.raises(MaxDepthExceededError, match=r"Maximum nesting depth \(128\)"):
+        serialize(deep)
+
+    assert serialize([[1, 2]], max_depth=2) == [[1, 2]]
+    with pytest.raises(MaxDepthExceededError, match=r"Maximum nesting depth \(1\)"):
+        serialize([[1, 2]], max_depth=1)
 
 
 def test_dumps_rejects_allow_nan_true_and_forwards_kwargs() -> None:

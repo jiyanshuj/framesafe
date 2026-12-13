@@ -11,8 +11,10 @@ FrameSafe converts Pandas DataFrames, Series, NumPy scalars/arrays, timestamps, 
 - **Missing-value handling:** Converts `NaN`, `NaT`, and `pd.NA` to `None` (`null` in JSON), or raises `MissingValueError` when `nan_mode="error"`.
 - **Infinity handling:** Configurable `+inf` / `-inf` policies via `inf_mode="null"` (default), `"error"`, or `"string"`.
 - **Datetime serialization:** Serializes `datetime`, `date`, `time`, `pd.Timestamp`, and `np.datetime64` as ISO 8601 strings (or integer Unix milliseconds with `datetime_mode="epoch_ms"`), and `timedelta` / `pd.Timedelta` / `np.timedelta64` as ISO 8601 durations.
-- **Configurable policies & nested support:** Share `SerializationPolicy` instances across `serialize()`, `dumps()`, and `FrameSafeResponse`, and handle nested `dict`, `list`, and `tuple` payloads without mutating original inputs.
+- **Configurable policies & nested support:** Share `SerializationPolicy` instances across `serialize()`, `dumps()`, and `FrameSafeResponse`, enforce a configurable `max_depth` (default `128`) against deeply nested DoS payloads, reject colliding keys/duplicate columns with `KeyCollisionError`, and handle nested `dict`, `list`, and `tuple` payloads without mutating original inputs.
 - **Optional FastAPI integration:** Provides `FrameSafeResponse` when installed with `framesafe[fastapi]`.
+
+> **JavaScript Interoperability Note:** FrameSafe preserves full 64-bit integer precision in RFC 8259 JSON (including integers outside $\pm(2^{53} - 1)$). However, standard JavaScript `JSON.parse()` decodes all JSON numbers into IEEE-754 float64 values and silently rounds integers beyond `Number.MAX_SAFE_INTEGER` (`9007199254740991`). If your API consumers are browser clients handling 64-bit IDs, cast those columns to strings before serializing.
 
 ## Installation
 

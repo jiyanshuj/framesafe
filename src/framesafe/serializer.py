@@ -20,9 +20,15 @@ def _resolve_policy(
     inf_mode: InfinityMode | None,
     nan_mode: MissingMode | None,
     datetime_mode: DatetimeMode | None,
+    max_depth: int | None,
 ) -> SerializationPolicy:
     base = policy if policy is not None else DEFAULT_POLICY
-    if inf_mode is None and nan_mode is None and datetime_mode is None:
+    if (
+        inf_mode is None
+        and nan_mode is None
+        and datetime_mode is None
+        and max_depth is None
+    ):
         return base
     return SerializationPolicy(
         inf_mode=inf_mode if inf_mode is not None else base.inf_mode,
@@ -30,6 +36,7 @@ def _resolve_policy(
         datetime_mode=(
             datetime_mode if datetime_mode is not None else base.datetime_mode
         ),
+        max_depth=max_depth if max_depth is not None else base.max_depth,
     )
 
 
@@ -40,6 +47,7 @@ def serialize(
     inf_mode: InfinityMode | None = None,
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
+    max_depth: int | None = None,
 ) -> Any:
     """Convert Pandas, NumPy, and nested Python objects into JSON-compatible types.
 
@@ -51,11 +59,12 @@ def serialize(
         nan_mode: Override for ``NaN`` / ``NaT`` / ``pd.NA`` handling (``"null"`` or
             ``"error"``).
         datetime_mode: Override for datetime formatting (``"iso"`` or ``"epoch_ms"``).
+        max_depth: Override for maximum container nesting depth.
 
     Returns:
         A new structure composed strictly of JSON-compatible Python built-ins.
     """
-    resolved = _resolve_policy(policy, inf_mode, nan_mode, datetime_mode)
+    resolved = _resolve_policy(policy, inf_mode, nan_mode, datetime_mode, max_depth)
     return convert_value(data, resolved, "$", set())
 
 
@@ -66,6 +75,7 @@ def to_json_compatible(
     inf_mode: InfinityMode | None = None,
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
+    max_depth: int | None = None,
 ) -> Any:
     """Alias for :func:`serialize`."""
     return serialize(
@@ -74,6 +84,7 @@ def to_json_compatible(
         inf_mode=inf_mode,
         nan_mode=nan_mode,
         datetime_mode=datetime_mode,
+        max_depth=max_depth,
     )
 
 
@@ -84,6 +95,7 @@ def dumps(
     inf_mode: InfinityMode | None = None,
     nan_mode: MissingMode | None = None,
     datetime_mode: DatetimeMode | None = None,
+    max_depth: int | None = None,
     **json_kwargs: Any,
 ) -> str:
     """Serialize ``data`` into a strict JSON string with ``allow_nan=False``.
@@ -96,6 +108,7 @@ def dumps(
         nan_mode: Override for ``NaN`` / ``NaT`` / ``pd.NA`` handling (``"null"`` or
             ``"error"``).
         datetime_mode: Override for datetime formatting (``"iso"`` or ``"epoch_ms"``).
+        max_depth: Override for maximum container nesting depth.
         **json_kwargs: Additional keyword arguments forwarded to ``json.dumps``
             (such as ``indent``, ``sort_keys``, ``ensure_ascii``, or ``separators``).
             Passing ``allow_nan=True`` raises ``ValueError``.
@@ -117,5 +130,6 @@ def dumps(
         inf_mode=inf_mode,
         nan_mode=nan_mode,
         datetime_mode=datetime_mode,
+        max_depth=max_depth,
     )
     return json.dumps(converted, allow_nan=False, **json_kwargs)

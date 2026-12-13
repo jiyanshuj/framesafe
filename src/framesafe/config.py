@@ -25,11 +25,14 @@ class SerializationPolicy:
             ``"error"``).
         datetime_mode: How to serialize datetimes and timestamps (``"iso"`` for
             ISO 8601 strings or ``"epoch_ms"`` for integer Unix milliseconds).
+        max_depth: Maximum container nesting depth allowed before raising
+            ``MaxDepthExceededError`` (default ``128``).
     """
 
     inf_mode: InfinityMode = "null"
     nan_mode: MissingMode = "null"
     datetime_mode: DatetimeMode = "iso"
+    max_depth: int = 128
 
     def __post_init__(self) -> None:
         if self.inf_mode not in _VALID_INF_MODES:
@@ -45,6 +48,14 @@ class SerializationPolicy:
             raise ValueError(
                 f"Invalid datetime_mode {self.datetime_mode!r}. "
                 "Expected 'iso' or 'epoch_ms'."
+            )
+        if (
+            isinstance(self.max_depth, bool)
+            or not isinstance(self.max_depth, int)
+            or self.max_depth < 1
+        ):
+            raise ValueError(
+                f"Invalid max_depth {self.max_depth!r}. Expected an integer >= 1."
             )
 
 

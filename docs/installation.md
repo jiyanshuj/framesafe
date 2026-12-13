@@ -28,7 +28,7 @@ pip install "framesafe[fastapi]"
 Clone the repository and install in editable mode with development tools:
 
 ```bash
-git clone https://github.com/jiyanshuj/framesafe.git
+git clone https://github.com/jiyanshujain/framesafe.git
 cd framesafe
 python -m venv .venv
 # Linux / macOS: source .venv/bin/activate
